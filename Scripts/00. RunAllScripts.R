@@ -42,6 +42,14 @@ source("Scripts/15. Model_Comparison.R")
 # ---- Phase 6: Agentic AI (Python — run separately) ----
 # Scripts/20. Agentic_AI.ipynb
 
+# ---- Phase 7: Large Language Models (Python — run separately, in order) ----
+# Scripts/21. LLM_Tokenization.ipynb
+# Scripts/22. LLM_Transformer_From_Scratch.ipynb
+# Scripts/23. LLM_Using_Open_Models.ipynb
+# Scripts/24. LLM_Fine_Tuning_LoRA.ipynb
+# Scripts/25. LLM_RAG_From_Scratch.ipynb
+# Scripts/26. LLM_Harness_and_Agents.ipynb
+
 cat("\n===========================\n")
 cat("All R scripts complete.\n")
 cat("===========================\n")
