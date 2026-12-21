@@ -12,7 +12,7 @@
 #   3. Propensity scores — balancing treated vs untreated groups
 #   4. Inverse Probability Weighting (IPW) — causal effect estimation
 #   5. Causal Forests (grf) — heterogeneous treatment effects
-#   6. Double/Debiased ML concepts
+#   6. Double/Debiased ML (DML) — a short cross-fitted version (Section 7B)
 #
 # Treatment: smoking (Current vs Never)
 # Outcome: heart_disease (binary: 0/1)
@@ -28,10 +28,16 @@ pacman::p_load(
   ggplot2, patchwork, scales,
   caret, pROC,
   grf,           # Generalized Random Forests (Causal Forest)
-  glmnet         # For propensity score estimation
+  glmnet,        # For propensity score estimation
+  here           # Finds the project root folder (see setwd below)
 )
 
-setwd(dirname(dirname(rstudioapi::getActiveDocumentContext()$path)))
+# ---- Working directory ----
+# All paths below are relative to the project root (the folder that holds the
+# .Rproj file). here::here() finds that folder from wherever you run the script
+# (RStudio, VS Code, or the command line), unlike rstudioapi, which only works
+# inside RStudio.
+setwd(here::here())
 dir.create("Outputs/Causal_ML", showWarnings = FALSE, recursive = TRUE)
 out_dir <- "Outputs/Causal_ML"
 
@@ -113,6 +119,52 @@ col_effect  <- "#43A047"   # Green = causal effect
 #    then estimate the causal effect from the residuals.
 #    Conceptually: "After ML removes confounding, what's left
 #    is the causal effect."
+#
+# ------------------------------------------------------------ #
+# THE CAUSAL PICTURE (a DAG = Directed Acyclic Graph)
+# ------------------------------------------------------------ #
+# A DAG is a drawing where an arrow A -> B means "A causes B". Before
+# any statistics, decide which variables belong WHERE in this picture.
+# In our (synthetic) data, the story is:
+#
+#        age, sex, education  (pre-treatment: they come BEFORE smoking)
+#            |         \
+#            v          \
+#         SMOKING ---------------------> HEART DISEASE
+#            |                                ^
+#            v                                |
+#   bmi, sbp, dbp, cholesterol, glucose ------+
+#   (mediators: smoking CHANGES them, and they in turn affect the heart)
+#
+# Three kinds of variable, three different jobs:
+#   - CONFOUNDER: causes both smoking and heart disease (age, sex, education
+#     here). We MUST adjust for these.
+#   - MEDIATOR: sits ON the pathway smoking -> mediator -> heart disease.
+#     Smoking raises blood pressure and cholesterol, and those raise heart
+#     disease risk. That is PART of how smoking harms the heart. If we adjust
+#     for mediators we block that pathway and estimate only the leftover
+#     "direct" effect, which underestimates the total effect of smoking.
+#   - COLLIDER (not used here): caused by two other variables; adjusting for
+#     it can CREATE false associations.
+# Rule of thumb: adjust only for variables measured BEFORE the treatment.
+# That is why our adjustment set below is demographics only, and bmi, sbp,
+# dbp, cholesterol and fasting_glucose are deliberately LEFT OUT.
+# (For your own data you can draw a DAG with the `dagitty` R package or
+# at dagitty.net.)
+#
+# ------------------------------------------------------------ #
+# THE ASSUMPTIONS THAT MAKE "ADJUSTED" MEAN "CAUSAL"
+# ------------------------------------------------------------ #
+# No method below is magic. Each estimate is causal ONLY IF these hold:
+#   1. NO UNMEASURED CONFOUNDING (exchangeability): after adjusting for our
+#      confounders, nothing else causes both smoking and heart disease.
+#      This can never be proven from data; it comes from subject knowledge.
+#      (It holds here by construction, because we wrote the data generator.)
+#   2. POSITIVITY (overlap): every kind of patient has some chance of being
+#      a smoker AND of being a non-smoker (propensity strictly between 0
+#      and 1). Otherwise there is nobody to compare against.
+#   3. CONSISTENCY / SUTVA: "smoking" means one well-defined thing, and one
+#      person's smoking does not change another person's outcome.
 # ============================================================ #
 
 
@@ -144,10 +196,17 @@ cat("Treatment (Current smoker):", sum(ml_data$treatment), "(",
 cat("Heart disease rate — Smokers:", round(mean(ml_data$heart_disease[ml_data$treatment == 1]) * 100, 1),
     "% | Non-smokers:", round(mean(ml_data$heart_disease[ml_data$treatment == 0]) * 100, 1), "%\n")
 
-# Confounders: variables that could affect both smoking and heart disease
-confounders <- c("age", "sex", "race", "education", "income",
-                 "alcohol_use", "physical_activity",
-                 "bmi", "sbp", "dbp", "cholesterol", "fasting_glucose")
+# Confounders: PRE-TREATMENT variables that could affect both smoking and
+# heart disease (see the DAG in Section 1).
+# We deliberately do NOT include bmi, sbp, dbp, cholesterol, fasting_glucose:
+# in this dataset smoking raises blood pressure and cholesterol, and those in
+# turn raise heart disease risk, so they are MEDIATORS (part of smoking's
+# effect), not confounders. Adjusting for them would "adjust away" part of
+# the very effect we want to measure.
+# We also leave out alcohol_use and physical_activity: they are measured at
+# the same time as smoking, so we cannot be sure they come BEFORE it, and
+# in this data they neither drive smoking nor heart disease directly.
+confounders <- c("age", "sex", "race", "education", "income")
 
 outcome <- "heart_disease"
 
@@ -164,7 +223,7 @@ cat("\n--- Naive Estimate (unadjusted) ---\n")
 cat("Heart disease rate difference (smoker - non-smoker):",
     round(naive_diff * 100, 2), "percentage points\n")
 cat("This is the ASSOCIATION, not the causal effect.\n")
-cat("It's biased by confounders (age, income, education, etc.)\n")
+cat("It's biased by confounders (age, sex, education, etc.)\n")
 
 
 # ============================================================ #
@@ -175,14 +234,27 @@ cat("It's biased by confounders (age, income, education, etc.)\n")
 # If they differ, we need adjustment.
 
 # ---- 4a: Covariate Balance Before Adjustment ----
-numeric_confounders <- c("age", "bmi", "sbp", "dbp", "cholesterol",
-                         "fasting_glucose", "income", "physical_activity")
+# We check balance on every column of the design matrix (numeric variables plus
+# the dummy 0/1 columns for sex, race and education), so categorical
+# confounders are checked too.
+ps_formula <- as.formula(paste("~", paste(confounders, collapse = " + ")))
+ps_matrix  <- model.matrix(ps_formula, data = ml_data)[, -1]
+balance_vars <- colnames(ps_matrix)
+trt <- ml_data$treatment
 
-balance_before <- purrr::map_dfr(numeric_confounders, function(var) {
-  treated_mean <- mean(ml_data[[var]][ml_data$treatment == 1])
-  control_mean <- mean(ml_data[[var]][ml_data$treatment == 0])
-  pooled_sd    <- sd(ml_data[[var]])
-  smd <- (treated_mean - control_mean) / pooled_sd  # Standardized mean difference
+# Standardized mean difference (SMD) = difference in means / POOLED SD,
+# where pooled SD = sqrt((var in treated + var in control) / 2).
+# Using the pooled SD of the two groups (rather than the SD of everyone mixed
+# together) is the standard definition, and the SD is held fixed (computed
+# BEFORE weighting) so that "before" and "after" are on the same scale.
+pooled_sds <- apply(ps_matrix, 2, function(col) {
+  sqrt((var(col[trt == 1]) + var(col[trt == 0])) / 2)
+})
+
+balance_before <- purrr::map_dfr(balance_vars, function(var) {
+  treated_mean <- mean(ps_matrix[trt == 1, var])
+  control_mean <- mean(ps_matrix[trt == 0, var])
+  smd <- (treated_mean - control_mean) / pooled_sds[var]
   tibble(variable = var, treated = treated_mean, control = control_mean,
          smd = round(smd, 3))
 })
@@ -232,8 +304,7 @@ ggsave(file.path(out_dir, "01_balance_before.png"), p_balance_before,
 
 # ---- 5a: Estimate Propensity Score ----
 # Use logistic regression (via glmnet) to predict treatment from confounders
-ps_formula <- as.formula(paste("~", paste(confounders, collapse = " + ")))
-ps_matrix  <- model.matrix(ps_formula, data = ml_data)[, -1]
+# (ps_formula and ps_matrix were built in Section 4a)
 
 set.seed(42)
 ps_model <- glmnet::cv.glmnet(
@@ -282,8 +353,17 @@ ggsave(file.path(out_dir, "02_propensity_scores.png"), p_ps,
 # Then the weighted difference in outcomes = Average Treatment Effect (ATE).
 
 # ---- 6a: Compute IPW Weights ----
-# Clip propensity scores to avoid extreme weights (standard practice)
+# Clip propensity scores to avoid extreme weights (standard practice).
+# CAUTION: clipping is not free. A patient with a true propensity of 0.01
+# gets weight 1/0.05 = 20 instead of 100, which reduces noise, but the
+# weighted pseudo-population no longer matches the real population exactly
+# for those extreme patients. In effect we trade a little BIAS for less
+# VARIANCE, and the number we estimate drifts away from the pure ATE (average
+# effect over everyone) towards "the effect among patients with overlap".
+# Always report how many patients were clipped (printed below).
 ps_clipped <- pmax(pmin(ml_data$propensity_score, 0.95), 0.05)
+cat("\nPatients clipped by the 0.05/0.95 rule:",
+    sum(ml_data$propensity_score < 0.05 | ml_data$propensity_score > 0.95), "\n")
 
 ml_data$ipw_weight <- ifelse(
   ml_data$treatment == 1,
@@ -316,13 +396,13 @@ cat("Difference:", round((naive_diff - ipw_ate) * 100, 2),
 
 
 # ---- 6c: Check Balance After IPW ----
-balance_after <- purrr::map_dfr(numeric_confounders, function(var) {
-  treated_wmean <- weighted.mean(ml_data[[var]][ml_data$treatment == 1],
-                                 ml_data$ipw_weight[ml_data$treatment == 1])
-  control_wmean <- weighted.mean(ml_data[[var]][ml_data$treatment == 0],
-                                 ml_data$ipw_weight[ml_data$treatment == 0])
-  pooled_sd     <- sd(ml_data[[var]])
-  smd <- (treated_wmean - control_wmean) / pooled_sd
+balance_after <- purrr::map_dfr(balance_vars, function(var) {
+  treated_wmean <- weighted.mean(ps_matrix[trt == 1, var],
+                                 ml_data$ipw_weight[trt == 1])
+  control_wmean <- weighted.mean(ps_matrix[trt == 0, var],
+                                 ml_data$ipw_weight[trt == 0])
+  # Same pooled SD as before weighting, so the two SMDs are comparable
+  smd <- (treated_wmean - control_wmean) / pooled_sds[var]
   tibble(variable = var, smd_before = balance_before$smd[balance_before$variable == var],
          smd_after = round(smd, 3))
 })
@@ -382,7 +462,8 @@ ggsave(file.path(out_dir, "03_love_plot.png"), p_love,
 
 # ---- 7a: Prepare Data for grf ----
 # grf wants a numeric matrix X, binary treatment W, binary outcome Y
-X_causal <- model.matrix(ps_formula, data = ml_data)[, -1]
+# X uses the SAME pre-treatment confounders (no mediators; see Section 1).
+X_causal <- ps_matrix
 W_causal <- ml_data$treatment
 Y_causal <- ml_data$heart_disease
 
@@ -483,10 +564,31 @@ ggsave(file.path(out_dir, "06_cate_by_bmi.png"), p_cate_bmi,
        width = 10, height = 7, dpi = 150, bg = "white")
 
 
+# ---- 7g2: Did the forest find REAL heterogeneity? (calibration test) ----
+# A causal forest will always output a different CATE for each patient, even
+# if the true effect is identical for everyone (then the differences are pure
+# noise). grf::test_calibration() checks this honestly:
+#   - mean.forest.prediction ~ 1: the forest's AVERAGE effect is well calibrated.
+#   - differential.forest.prediction ~ 1 (with a small p-value): the forest's
+#     patient-to-patient VARIATION tracks real variation. A coefficient near 0
+#     or a large p-value means the apparent heterogeneity is mostly noise.
+cal_test <- grf::test_calibration(cf_model)
+cat("\n--- Calibration test for heterogeneity ---\n")
+print(cal_test)
+diff_p <- cal_test["differential.forest.prediction", 4]
+cat("Differential coefficient p-value:", round(diff_p, 4),
+    if (diff_p < 0.05) "-> evidence of genuine heterogeneity\n"
+    else "-> NO clear evidence of heterogeneity; treat the CATE spread as mostly noise\n")
+
+
 # ---- 7h: Variable Importance for Treatment Effect Heterogeneity ----
 # Which variables drive DIFFERENCES in the causal effect across patients?
 # This is NOT the same as predictive importance — it's asking
 # "what determines WHO is most affected by smoking?"
+# Technically, grf's variable_importance() is a (depth-weighted) count of how
+# often the forest SPLITS on each variable. It is a rough guide, not a causal
+# or effect-size measure: correlated variables share the credit, and a
+# variable can be split on often without truly changing the effect.
 cf_vimp <- grf::variable_importance(cf_model)
 vimp_df <- tibble(
   feature    = colnames(X_causal),
@@ -500,8 +602,8 @@ p_vimp <- ggplot(vimp_df, aes(x = importance, y = forcats::fct_rev(feature))) +
   geom_col(fill = col_effect, width = 0.7) +
   labs(
     title    = "Variable Importance — What Drives Effect Heterogeneity?",
-    subtitle = "NOT predictive importance. This shows which variables determine\nWHO is most affected by smoking. High = the causal effect varies\na lot along this variable.",
-    x = "Importance (fraction of splits)", y = NULL
+    subtitle = "NOT predictive importance. This shows which variables determine\nWHO is most affected by smoking. High = the forest\nsplits on this variable often (a rough guide, not an effect size).",
+    x = "Importance (depth-weighted split frequency)", y = NULL
   ) +
   theme_ml
 
@@ -511,30 +613,85 @@ ggsave(file.path(out_dir, "07_causal_variable_importance.png"), p_vimp,
 
 
 # ============================================================ #
-# SECTION 8: COMPARISON — NAIVE vs IPW vs CAUSAL FOREST
+# SECTION 7B: DOUBLE / DEBIASED ML (DML), BY HAND
+# ============================================================ #
+#
+# IDEA (the "partialling-out" recipe of Chernozhukov et al. 2018):
+#   1. Use ML to predict the OUTCOME from confounders:  Y_hat = E[Y | X]
+#   2. Use ML to predict the TREATMENT from confounders: W_hat = E[W | X]
+#   3. Take residuals:   Y_res = Y - Y_hat    (what X cannot explain in Y)
+#                        W_res = W - W_hat    (what X cannot explain in W)
+#      The residual W_res is the part of smoking that is NOT explained by the
+#      confounders — it behaves like a randomised nudge.
+#   4. Regress Y_res on W_res. The slope is the causal effect.
+#
+# CROSS-FITTING (the "double/debiased" part): we never predict a patient with
+#   a model that was trained on that same patient. Split the data into K
+#   folds; for each fold, train on the OTHER folds and predict the held-out
+#   fold. Otherwise the flexible ML models would overfit, and the overfitting
+#   bias would leak into the effect estimate (the same leakage idea as
+#   out-of-fold predictions in Script 12).
+#
+# CAVEAT: this "partially linear" version assumes ONE constant effect (a
+#   single slope) and treats the binary outcome as a linear probability, so
+#   it is a simple average-effect estimate. The causal forest above relaxes this.
+
+K_dml     <- 5
+set.seed(42)
+dml_folds <- sample(rep(seq_len(K_dml), length.out = nrow(ml_data)))
+Y_res <- numeric(nrow(ml_data))
+W_res <- numeric(nrow(ml_data))
+
+for (k in seq_len(K_dml)) {
+  tr <- dml_folds != k   # train on the other folds
+  te <- dml_folds == k   # predict the held-out fold
+  # Learner 1: forest predicting the outcome from confounders
+  rf_y <- grf::regression_forest(X_causal[tr, ], Y_causal[tr], num.trees = 500, seed = 42)
+  # Learner 2: forest predicting treatment (smoking) from confounders
+  rf_w <- grf::regression_forest(X_causal[tr, ], W_causal[tr], num.trees = 500, seed = 42)
+  Y_res[te] <- Y_causal[te] - predict(rf_y, X_causal[te, ])$predictions
+  W_res[te] <- W_causal[te] - predict(rf_w, X_causal[te, ])$predictions
+}
+
+# Final step: residual-on-residual slope, with a standard error based on the
+# estimating equation's influence values (robust to heteroskedasticity).
+dml_theta <- sum(W_res * Y_res) / sum(W_res^2)
+dml_psi   <- W_res * (Y_res - dml_theta * W_res)
+dml_se    <- sqrt(mean(dml_psi^2) / mean(W_res^2)^2 / nrow(ml_data))
+
+cat("\n--- Double/Debiased ML (cross-fitted, partially linear) ---\n")
+cat("DML ATE:", round(dml_theta, 4), "± SE:", round(dml_se, 4), "\n")
+cat("95% CI: [", round(dml_theta - 1.96 * dml_se, 4), ",",
+    round(dml_theta + 1.96 * dml_se, 4), "]\n")
+
+
+# ============================================================ #
+# SECTION 8: COMPARISON — NAIVE vs IPW vs DML vs CAUSAL FOREST
 # ============================================================ #
 
 estimates_df <- tibble(
-  method   = c("Naive (unadjusted)", "IPW (weighted)", "Causal Forest"),
-  ate      = c(naive_diff, ipw_ate, ate_estimate[1]),
-  se       = c(NA, NA, ate_estimate[2]),
-  type     = c("Biased", "Adjusted", "Adjusted")
+  method   = c("Naive (unadjusted)", "IPW (weighted)", "Double ML", "Causal Forest"),
+  ate      = c(naive_diff, ipw_ate, dml_theta, ate_estimate[1]),
+  se       = c(NA, NA, dml_se, ate_estimate[2]),
+  type     = c("Biased", "Adjusted", "Adjusted", "Adjusted")
 )
 
 estimates_df$method <- forcats::fct_inorder(estimates_df$method)
 
 p_comparison <- ggplot(estimates_df, aes(x = ate * 100, y = method, fill = type)) +
   geom_col(width = 0.5) +
-  geom_errorbarh(aes(xmin = (ate - 1.96 * se) * 100,
-                     xmax = (ate + 1.96 * se) * 100),
-                 height = 0.2, na.rm = TRUE) +
+  # Horizontal 95% interval bars. geom_errorbarh() is deprecated; the modern
+  # way is geom_errorbar(orientation = "y") with xmin/xmax.
+  geom_errorbar(aes(xmin = (ate - 1.96 * se) * 100,
+                    xmax = (ate + 1.96 * se) * 100),
+                orientation = "y", width = 0.2, na.rm = TRUE) +
   geom_text(aes(label = paste0(round(ate * 100, 2), "pp")),
             hjust = -0.2, fontface = "bold", size = 4) +
   scale_fill_manual(values = c("Biased" = col_treat, "Adjusted" = col_effect)) +
   scale_x_continuous(expand = expansion(mult = c(0, 0.2))) +
   labs(
     title    = "Causal Effect Estimates — Naive vs Adjusted",
-    subtitle = "Naive = just compare group means (biased by confounders).\nIPW and Causal Forest adjust for confounders.\nDifference between naive and adjusted = confounding bias.",
+    subtitle = "Naive = just compare group means (biased by confounders).\nIPW, Double ML and Causal Forest adjust for pre-treatment confounders\n(valid only if the assumptions in Section 1 hold).\nDifference between naive and adjusted = confounding bias.",
     x = "Average Treatment Effect (percentage points)",
     y = NULL, fill = NULL
   ) +
@@ -553,6 +710,8 @@ results_causal <- list(
   naive_ate    = naive_diff,
   ipw_ate      = ipw_ate,
   cf_ate       = ate_estimate,
+  dml_ate      = c(estimate = dml_theta, se = dml_se),
+  calibration  = cal_test,
   cate_summary = summary(ml_data$cate),
   balance      = balance_after,
   cf_vimp      = vimp_df
@@ -572,6 +731,7 @@ cat("Treatment: Current smoking vs Never smoking\n")
 cat("Outcome: Heart disease\n")
 cat("Naive ATE:         ", round(naive_diff * 100, 2), "pp\n")
 cat("IPW ATE:           ", round(ipw_ate * 100, 2), "pp\n")
+cat("Double ML ATE:     ", round(dml_theta * 100, 2), "pp ± ", round(dml_se * 100, 2), "\n")
 cat("Causal Forest ATE: ", round(ate_estimate[1] * 100, 2), "pp ± ",
     round(ate_estimate[2] * 100, 2), "\n")
 
@@ -589,6 +749,7 @@ cat("    treated and control groups are comparable on confounders.\n")
 cat("    The weighted difference = causal effect estimate.\n")
 cat("5.  The LOVE PLOT checks balance: after IPW, all SMDs should\n")
 cat("    be < 0.1, meaning confounders are balanced.\n")
+cat("    SMD uses the POOLED SD of the two groups.\n")
 cat("6.  CAUSAL FORESTS estimate HETEROGENEOUS effects: how the\n")
 cat("    causal effect varies across patient subgroups. Not just\n")
 cat("    'does smoking cause heart disease?' but 'for WHOM is it\n")
@@ -598,6 +759,14 @@ cat("    DIFFERENCES in the causal effect, not which features predict\n")
 cat("    the outcome. These are fundamentally different questions.\n")
 cat("8.  HONEST estimation in Causal Forests prevents overfitting:\n")
 cat("    one subsample finds splits, another estimates effects.\n")
+cat("9.  ADJUST ONLY FOR PRE-TREATMENT CONFOUNDERS. Mediators (blood\n")
+cat("    pressure, cholesterol...) lie on the path from smoking to heart\n")
+cat("    disease; adjusting for them hides part of the effect.\n")
+cat("10. Causal claims rest on ASSUMPTIONS (no unmeasured confounding,\n")
+cat("    positivity, consistency) that no algorithm can verify.\n")
+cat("11. DOUBLE ML = cross-fitted ML for outcome and treatment, then a\n")
+cat("    residual-on-residual regression (Section 7B).\n")
+cat("12. Use test_calibration() before believing patient-level CATEs.\n")
 
 cat("\nWHEN TO USE CAUSAL ML:\n")
 cat("  IPW:           Simple treatment effect estimation, publications\n")

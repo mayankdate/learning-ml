@@ -2,7 +2,7 @@
 name = "learningml"
 version = "0.1.0"
 requires-python = ">=3.12"
-# Python packages for notebooks 16-20. Scripts 01-15 are R and need none of this.
+# Python packages for notebooks 16-26. Scripts 01-15 are R and need none of this.
 dependencies = [
     # Data and plotting (all notebooks)
     "numpy",
@@ -20,6 +20,10 @@ dependencies = [
     "openai",
     "tiktoken",
     "python-dotenv",
+    # 21-26 LLM track (tokenization, tiny GPT, open models, LoRA, RAG, harness)
+    "peft>=0.22.0",            # LoRA adapters (24)
+    "accelerate>=1.16.0",      # needed by transformers for device_map loading (23)
+    "rank-bm25>=0.2.2",        # BM25 keyword search (25)
 ]
 
 [dependency-groups]

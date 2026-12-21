@@ -2,9 +2,9 @@
 
 ## Purpose
 
-LearningML is a personal R learning library covering 20 machine-learning
+LearningML is a personal R learning library covering 26 machine-learning
 topics, from classical supervised models through deep learning, NLP, embeddings,
-and agentic AI. Each script is a self-contained tutorial: it generates synthetic
+agentic AI, and a large-language-model track (21–26). Each script is a self-contained tutorial: it generates synthetic
 data, trains models, produces evaluation outputs, and is heavily commented for
 learning.
 
@@ -35,11 +35,18 @@ LearningML/
 │   ├── 17. Embeddings_and_Semantic_Search.ipynb
 │   ├── 18. Generative_AI_Concepts.ipynb
 │   ├── 19. Synthetic_Data_Generation.ipynb
-│   └── 20. Agentic_AI.ipynb
+│   ├── 20. Agentic_AI.ipynb
+│   ├── 21. LLM_Tokenization.ipynb
+│   ├── 22. LLM_Transformer_From_Scratch.ipynb
+│   ├── 23. LLM_Using_Open_Models.ipynb
+│   ├── 24. LLM_Fine_Tuning_LoRA.ipynb
+│   ├── 25. LLM_RAG_From_Scratch.ipynb
+│   └── 26. LLM_Harness_and_Agents.ipynb
 └── LearningML.Rproj
 ```
 
-Scripts 01–15 are R; 16–20 are Python notebooks. Open the project in
+Scripts 01–15 are R; 16–26 are Python notebooks. 21–26 form an LLM track and
+are meant to be read in order; each generates its own synthetic notes. Open the project in
 RStudio using `LearningML.Rproj`.
 
 ## Key conventions
@@ -57,7 +64,7 @@ RStudio using `LearningML.Rproj`.
   (RStudio Plots pane) or to a path relative to the script's working directory.
   Do not introduce a shared `Output/` folder without the owner's approval.
 - **Run order:** `00. RunAllScripts.R` sources 01–15 sequentially. It does not
-  run 16–20 (Python notebooks) — run `uv sync` once, then open those with the
+  run 16–26 (Python notebooks) — run `uv sync` once, then open those with the
   `.venv` kernel. Add a Python package with `uv add <pkg>`, never `!pip install`.
 
 ## Commands
@@ -75,7 +82,7 @@ source("Scripts/00. CreateDummyData.R")  # will auto-install via pacman
 
 ## Change guidelines
 
-- When adding a new topic, add a new numbered script (`21. <Topic>.R` or
+- When adding a new topic, add a new numbered script (`27. <Topic>.R` or
   `.ipynb`). Do not fold new content into an existing script — keep each
   topic separate.
 - When modifying a script, preserve all inline comments and explanations.

@@ -1,6 +1,6 @@
 # LearningML
 
-A personal R + Python learning library covering 20 machine-learning topics, from logistic regression through agentic AI. Each script is a self-contained tutorial: it generates synthetic data, trains a model, and produces evaluation outputs — with extensive comments explaining the concepts.
+A personal R + Python learning library covering 26 machine-learning topics, from logistic regression through large language models (LLMs). Each script is a self-contained tutorial: it generates synthetic data, trains a model, and produces evaluation outputs — with extensive comments explaining the concepts.
 
 ## Scripts
 
@@ -29,6 +29,24 @@ A personal R + Python learning library covering 20 machine-learning topics, from
 | 19 | `Synthetic_Data_Generation.ipynb` | Synthetic data (Python) |
 | 20 | `Agentic_AI.ipynb` | Agentic AI |
 
+### LLM track (21–26)
+
+Read these in order. Each notebook makes its own fictional clinical notes, so none of them
+need the R data file. 23–26 download a small open model (about 0.7 GB) from Hugging Face on
+first run; it fits on the RTX 4060 and also runs on CPU. Set `QUICK_RUN = True` in the
+config cell for a fast pass.
+
+| # | File | Topic |
+|---|------|-------|
+| 21 | `LLM_Tokenization.ipynb` | How text becomes tokens; Byte-Pair Encoding built from scratch |
+| 22 | `LLM_Transformer_From_Scratch.ipynb` | Attention by hand; train a tiny GPT on clinical notes |
+| 23 | `LLM_Using_Open_Models.ipynb` | Run an open-weights model locally: sampling, chat templates, memory |
+| 24 | `LLM_Fine_Tuning_LoRA.ipynb` | Fine-tuning vs LoRA; LoRA-tune a small model to output JSON |
+| 25 | `LLM_RAG_From_Scratch.ipynb` | Chunking, BM25 + dense + hybrid retrieval, evaluation, grounded answers |
+| 26 | `LLM_Harness_and_Agents.ipynb` | Build an LLM harness: tools, loop, guardrails, evals |
+
+See `references/LearningML_Roadmap.md` for the review of scripts 00–20 and planned additions.
+
 ## Running
 
 Open `LearningML.Rproj` in RStudio, then:
@@ -41,7 +59,7 @@ source("Scripts/00. RunAllScripts.R")
 source("Scripts/03. Random Forest.R")
 ```
 
-For Python notebooks (16–20), set up the environment once with [uv](https://docs.astral.sh/uv/):
+For Python notebooks (16–26), set up the environment once with [uv](https://docs.astral.sh/uv/):
 
 ```bash
 uv sync
@@ -55,4 +73,4 @@ runs on the CPU by default; `pyproject.toml` explains the three-line switch to t
 
 - R 4.0+ with `pacman` (`install.packages("pacman")`)
 - Each script auto-installs its own R packages via `pacman::p_load()`
-- [uv](https://docs.astral.sh/uv/) for notebooks 16–20 (installs Python 3.14 and the packages in `uv.lock`)
+- [uv](https://docs.astral.sh/uv/) for notebooks 16–26 (installs Python 3.14 and the packages in `uv.lock`)

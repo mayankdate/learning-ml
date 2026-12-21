@@ -13,15 +13,26 @@ pacman::p_load(
   dplyr, tidyr, stringr, forcats, readr,
   ggplot2, patchwork, viridis, scales, GGally,
   data.table, Hmisc, table1, kableExtra,
-  corrplot
+  corrplot, here
 )
+
+# NOTE ON MASKING: Hmisc (loaded above) defines its own `summarize()` and `src()`,
+# which can "mask" (hide) functions with the same name from dplyr. To stay safe we
+# always call dplyr functions with the dplyr:: prefix (e.g. dplyr::summarise,
+# dplyr::select). Rule of thumb: when two packages share a function name, the one
+# loaded LAST wins, so the explicit pkg::function() form removes any doubt.
 
 rm(list = ls()) #Clear environment
 if (!is.null(dev.list())) dev.off() #Clear plot/graphics
 gc() #Garbage Collection - Free memory
 
 
-setwd(dirname(dirname(rstudioapi::getActiveDocumentContext()$path)))
+# ---- Working directory ----
+# All paths below are relative to the project root (the folder that holds the
+# .Rproj file). here::here() finds that folder from wherever you run the script
+# (RStudio, VS Code, or the command line), unlike rstudioapi, which only works
+# inside RStudio.
+setwd(here::here())
 dir.create("Outputs/EDA", showWarnings = FALSE, recursive = TRUE)
 
 # ---- Load Data ----
@@ -311,9 +322,13 @@ ggsave("Outputs/EDA/07_income_vs_cost_by_edu.png", p_income_cost,
 
 p_prev_age <- ml_data %>%
   dplyr::mutate(age_group = cut(age,
-                                breaks = c(18, 30, 40, 50, 60, 70, 80, 95),
+                                # The top break is 96, not 95: with right = FALSE each
+                                # bin is [lower, upper), so a break of 95 would leave
+                                # people aged exactly 95 outside every bin (NA) and they
+                                # would silently vanish from the plot. 96 keeps them in "80+".
+                                breaks = c(18, 30, 40, 50, 60, 70, 80, 96),
                                 labels = c("18-29", "30-39", "40-49", "50-59", "60-69", "70-79", "80+"),
-                                right = FALSE
+                                right = FALSE, include.lowest = TRUE
   )) %>%
   tidyr::pivot_longer(
     cols = c(diabetes, heart_disease, cancer, mortality),
@@ -366,7 +381,7 @@ p_sex_outcomes <- ml_data %>%
   scale_fill_manual(values = pal_sex) +
   labs(
     title = "Outcome Prevalence by Sex",
-    subtitle = "Males have higher heart disease and mortality rates (built into the data)",
+    subtitle = "Sex effects were built into heart disease and mortality; other gaps are noise",
     x = NULL, y = "Prevalence (%)", fill = "Sex"
   ) +
   theme_ml
@@ -468,14 +483,49 @@ cat("Hospitalizations, mean (SD):", summary_stats$hosp_mean_sd, "\n")
 # Print key findings to console — what we learned before modeling
 # ============================================================ #
 
+# Rather than hard-coding claims ("10-25% prevalence", "males consistently higher"),
+# we COMPUTE the numbers first and print them, so the takeaways always match the data.
+prev <- outcome_summary$Prevalence
+names(prev) <- outcome_summary$Outcome
+
+# Prevalence by sex for every outcome (is "males higher" actually true for each one?)
+sex_prev <- ml_data %>%
+  tidyr::pivot_longer(cols = c(diabetes, heart_disease, cancer, mortality),
+                      names_to = "outcome", values_to = "value") %>%
+  dplyr::group_by(outcome, sex) %>%
+  dplyr::summarise(p = mean(value) * 100, .groups = "drop") %>%
+  tidyr::pivot_wider(names_from = sex, values_from = p) %>%
+  dplyr::mutate(higher_in = ifelse(Male > Female, "Male", "Female"),
+                diff_pts = round(Male - Female, 1))
+
+# Dose-response check across smoking levels
+smoke_prev <- ml_data %>%
+  dplyr::group_by(smoking_status) %>%
+  dplyr::summarise(heart_disease = mean(heart_disease) * 100,
+                   cancer = mean(cancer) * 100, .groups = "drop")
+dose_hd     <- !is.unsorted(smoke_prev$heart_disease)
+dose_cancer <- !is.unsorted(smoke_prev$cancer)
+
+cat("\n")
+cat("Computed prevalences (%):", paste(names(prev), prev, sep = " = ", collapse = " | "), "\n")
+cat("Prevalence by sex (%):\n")
+print(as.data.frame(sex_prev), row.names = FALSE)
+cat("Heart disease / cancer % by smoking (Never, Former, Current):\n")
+print(as.data.frame(smoke_prev), row.names = FALSE)
+
 cat("\n")
 cat("=== EDA KEY TAKEAWAYS ===\n")
 cat("1. Age is the dominant risk factor for all outcomes\n")
 cat("2. BMI clearly separates diabetics from non-diabetics\n")
-cat("3. Smoking shows dose-response: Never < Former < Current for heart disease & cancer\n")
+cat("3. Smoking dose-response (Never < Former < Current) holds for heart disease:",
+    dose_hd, "| for cancer:", dose_cancer, "\n")
 cat("4. Healthcare cost is right-skewed and log-normal — we should log-transform for regression\n")
-cat("5. Disease outcomes are moderately imbalanced (10-25% prevalence) — may need to consider class weights\n")
+cat("5. Outcome prevalence ranges from", min(prev), "% to", max(prev),
+    "% — the rarer outcomes are imbalanced, so consider class weights / PR-AUC\n")
 cat("6. Comorbidities (diabetes + heart disease) have compounding cost effects\n")
-cat("7. Males have consistently higher disease prevalence and mortality\n")
+cat("7. Higher in males for:", paste(sex_prev$outcome[sex_prev$higher_in == "Male"], collapse = ", "),
+    "| higher in females for:",
+    if (any(sex_prev$higher_in == "Female")) paste(sex_prev$outcome[sex_prev$higher_in == "Female"], collapse = ", ") else "none",
+    "\n   (sex was only built into some outcomes; small gaps elsewhere are random noise)\n")
 cat("8. Income and education show expected SES gradients\n")
 cat("=========================\n")

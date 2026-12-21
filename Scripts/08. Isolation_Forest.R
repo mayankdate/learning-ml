@@ -23,10 +23,16 @@ pacman::p_load(
   ggplot2, patchwork, scales, viridis,
   caret,      # dummyVars for one-hot encoding
   isotree,    # Isolation Forest — fast C++ implementation
-  uwot        # UMAP for 2D visualization of anomalies
+  uwot,       # UMAP for 2D visualization of anomalies
+  here        # here::here() finds the project root (see setwd below)
 )
 
-setwd(dirname(dirname(rstudioapi::getActiveDocumentContext()$path)))
+# ---- Working directory ----
+# All paths below are relative to the project root (the folder that holds the
+# .Rproj file). here::here() finds that folder from wherever you run the script
+# (RStudio, VS Code, or the command line), unlike rstudioapi, which only works
+# inside RStudio.
+setwd(here::here())
 dir.create("Outputs/Isolation_Forest", showWarnings = FALSE, recursive = TRUE)
 out_dir <- "Outputs/Isolation_Forest"
 
@@ -169,6 +175,13 @@ cat("Feature matrix:", nrow(X_numeric), "rows ×", ncol(X_numeric), "columns\n")
 # splits on individual features using random thresholds. Scaling
 # doesn't affect which splits isolate a point — the algorithm is
 # scale-invariant by design. This is one of its advantages.
+# (Careful: this holds for the CLASSIC version, ndim = 1, where each split
+# looks at one feature on its own. The Extended version in Section 5b splits
+# on weighted COMBINATIONS of features, e.g. 0.7*income + 0.3*age, and a
+# weighted sum depends on the units — income in dollars would swamp age in
+# years. So Extended IF is NOT scale-invariant; isotree guards against this by
+# standardising features internally for ndim > 1, but that is a choice made
+# for us, not a built-in property of the idea.)
 
 
 # ============================================================ #
@@ -187,7 +200,8 @@ cat("Feature matrix:", nrow(X_numeric), "rows ×", ncol(X_numeric), "columns\n")
 #   If your data has subtle anomalies, try larger samples.
 #
 # ndim: Number of features to combine per split.
-#   ndim = 1: split on one feature at a time (classic Isolation Forest)
+#   ndim = 1: split on one feature at a time (classic Isolation Forest;
+#     scale-invariant)
 #   ndim > 1: split on linear combinations of features
 #     (Extended Isolation Forest — can detect anomalies that are
 #     only unusual in COMBINATIONS of features, not individually)
@@ -329,6 +343,8 @@ ggsave(file.path(out_dir, "03_umap_anomalies_highlighted.png"), p_umap_flag,
 # ---- 4c: How Do Anomalies Differ? Feature Comparison ----
 # Compare feature distributions between normal and anomalous patients.
 # If the model is working, anomalies should have more extreme values.
+# We will CHECK that numerically below (standardised differences) instead of
+# just assuming it.
 
 compare_df <- ml_data %>%
   dplyr::select(is_anomaly, age, bmi, sbp, dbp, cholesterol,
@@ -427,7 +443,7 @@ p_disease <- ggplot(disease_bar_df, aes(x = group, y = pct, fill = group)) +
   scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
   labs(
     title    = "Anomaly Rate by Disease Status",
-    subtitle = "If anomaly detection is working, patients with diseases should be flagged\nmore often — their feature profiles are further from 'typical healthy'.",
+    subtitle = "Do patients with disease get flagged more often than the overall 5% rate?\nCompare each bar with 'Overall' — the answer is computed, not assumed.",
     x = NULL, y = "% Flagged as Anomaly"
   ) +
   theme_ml +
@@ -439,6 +455,32 @@ ggsave(file.path(out_dir, "06_anomaly_rate_by_disease.png"), p_disease,
 
 cat("\nAnomaly rates by group:\n")
 print(as.data.frame(disease_anomaly))
+
+# Compute (rather than assume) what the data say about disease and anomalies.
+disease_flagged_more <- disease_anomaly$heart_disease_pct > disease_anomaly$no_disease_pct
+cat("Heart disease patients flagged MORE often than non-disease patients? ",
+    disease_flagged_more, "\n")
+# Isolation Forest never saw the disease labels, and disease risk in this
+# synthetic data is a smooth function of many features — so a weak or even
+# absent link is a perfectly legitimate result.
+
+# Which features differ most between flagged and normal patients? We use the
+# standardised mean difference: (mean_anomaly - mean_normal) / overall SD.
+# Values far from 0 (say |d| > 0.5) mean that feature drives the flagging.
+num_feats <- c("age", "bmi", "sbp", "dbp", "cholesterol",
+               "fasting_glucose", "income", "physical_activity")
+feature_shift <- purrr::map_dfr(num_feats, function(f) {
+  x <- ml_data[[f]]
+  tibble(feature = f,
+         d = (mean(x[ml_data$is_anomaly == "Anomaly"]) -
+              mean(x[ml_data$is_anomaly == "Normal"])) / sd(x),
+         abs_d = abs(d))
+}) %>% dplyr::arrange(dplyr::desc(abs_d))
+cat("\nFeatures that differ most between flagged and normal patients:\n")
+print(as.data.frame(feature_shift))
+top_shift_feats <- feature_shift$feature[1:3]
+# Anomalies are unusual in BOTH directions (very low or very high), so a mean
+# shift can understate the effect; the boxplots in 4c show the spread too.
 
 
 # ---- 4f: Top 20 Most Anomalous Patients ----
@@ -513,6 +555,8 @@ ggsave(file.path(out_dir, "07_ntrees_sensitivity.png"), p_ntrees,
 #   Better for anomalies that are only unusual in COMBINATIONS
 #   (e.g., a patient with normal age AND normal cholesterol
 #   individually, but the COMBINATION is rare).
+# Because the splits use weighted sums of features, Extended IF is NOT
+# scale-invariant (see the note in Section 2); isotree standardises internally.
 set.seed(42)
 iso_extended <- isotree::isolation.forest(
   X_numeric, ntrees = 300, sample_size = 256, ndim = 2, nthreads = 1
@@ -553,17 +597,10 @@ ggsave(file.path(out_dir, "08_classic_vs_extended.png"), p_classic_vs_ext,
 # Isolation Forest also have high PREDICTED RISK of heart disease
 # from supervised models? If previous model results exist, let's check.
 
-xgb_preds_path <- "Outputs/Boosting/test_predictions_xgboost.rds"
-has_xgb <- file.exists(xgb_preds_path)
-
-if (has_xgb) {
-  # Load XGBoost predictions (only on test set, so we match on indices)
-  # Instead, we compare anomaly scores against disease status directly
-  cat("\nXGBoost predictions available — comparing anomaly scores to disease risk\n")
-}
-
-# Regardless of whether supervised results exist, we can plot the
-# anomaly score distribution split by actual heart disease status
+# (Script 04 saves XGBoost predictions only for the TEST set, so they cannot
+# be matched to all 25,000 patients here. Instead we compare anomaly scores
+# against actual heart disease status directly.)
+# Plot the anomaly score distribution split by actual heart disease status
 p_score_by_disease <- ggplot(ml_data,
                              aes(x = anomaly_score,
                                  fill = factor(heart_disease, labels = c("No", "Yes")))) +
@@ -584,6 +621,41 @@ ggsave(file.path(out_dir, "09_anomaly_by_disease_status.png"), p_score_by_diseas
 
 
 # ============================================================ #
+# SECTION 6b: DOES THE DETECTOR ACTUALLY WORK? INJECT KNOWN ANOMALIES
+# ============================================================ #
+# Problem: the real data have no "anomaly" labels, so we cannot score the
+# detector. Trick used in practice: PLANT anomalies whose identity we know,
+# then see whether the detector finds them. We copy 250 random patients and
+# push their labs to implausible extremes (6 standard deviations above the
+# mean for BMI, SBP, cholesterol and glucose — like a lab/entry error).
+set.seed(42)
+n_inject <- 250
+X_inj <- X_numeric[sample(nrow(X_numeric), n_inject), , drop = FALSE]
+for (f in c("bmi", "sbp", "cholesterol", "fasting_glucose")) {
+  X_inj[, f] <- mean(X_numeric[, f]) + 6 * sd(X_numeric[, f])
+}
+X_aug  <- rbind(X_numeric, X_inj)
+is_inj <- c(rep(FALSE, nrow(X_numeric)), rep(TRUE, n_inject))
+
+iso_val    <- isotree::isolation.forest(X_aug, ntrees = 300, sample_size = 256,
+                                        ndim = 1, nthreads = 1)
+scores_aug <- predict(iso_val, X_aug)
+
+# PRECISION@k: of the k highest-scoring rows, what fraction are planted?
+# RECALL: of all planted rows, what fraction land inside the top 5% flagged?
+top_k      <- order(scores_aug, decreasing = TRUE)[1:n_inject]
+thr_aug    <- quantile(scores_aug, 1 - anomaly_pct)
+precision_k <- mean(is_inj[top_k])
+recall_5pct <- mean(scores_aug[is_inj] >= thr_aug)
+cat("\nInjected-anomaly validation (", n_inject, "planted extreme patients):\n", sep = "")
+cat("  Precision in the top", n_inject, "scores:", round(precision_k, 3), "\n")
+cat("  Recall within the top 5% flagged:      ", round(recall_5pct, 3), "\n")
+# Values near 1 mean the detector reliably catches gross outliers. This
+# validates the MACHINERY on easy cases; it does not prove it finds the subtle
+# or clinically important oddities in real data.
+
+
+# ============================================================ #
 # SECTION 7: SAVE RESULTS
 # ============================================================ #
 
@@ -594,7 +666,9 @@ results_iso <- list(
   n_anomalies     = n_anomaly,
   anomaly_pct     = anomaly_pct,
   top_anomalies   = top_anomalies,
-  disease_anomaly = disease_anomaly
+  disease_anomaly = disease_anomaly,
+  feature_shift   = feature_shift,
+  injected_validation = c(precision_at_k = precision_k, recall_top5pct = recall_5pct)
 )
 
 saveRDS(results_iso, file.path(out_dir, "results_isolation_forest.rds"))
@@ -621,16 +695,22 @@ cat("   that get isolated quickly (few splits). Normal points need many splits.\
 cat("3. The anomaly SCORE (0-1) ranks patients by unusualness. The THRESHOLD\n")
 cat("   (which score = 'anomaly') is a business/clinical decision, not a\n")
 cat("   statistical one. Top 5% is common, but context matters.\n")
-cat("4. Isolation Forest is SCALE-INVARIANT — unlike K-Means or KNN,\n")
-cat("   it doesn't care about feature scales because it splits on thresholds.\n")
+cat("4. CLASSIC Isolation Forest (ndim=1) is SCALE-INVARIANT — unlike K-Means\n")
+cat("   or KNN, it splits on one feature's thresholds. Extended IF mixes\n")
+cat("   features in weighted sums, so it is not (isotree standardises for us).\n")
 cat("5. Classic IF (ndim=1) catches individually extreme features.\n")
 cat("   Extended IF (ndim=2+) catches unusual feature COMBINATIONS.\n")
 cat("6. More trees = more stable scores. 100-300 trees is usually enough.\n")
-cat("7. Anomalies in our data tend to be patients at extremes of age, BMI,\n")
-cat("   or blood pressure — clinically sensible. Patients with diseases\n")
-cat("   are flagged more often than healthy patients.\n")
-cat("8. UMAP visualization confirms anomalies appear at the edges of\n")
-cat("   patient clusters — they're in sparse, unusual regions of feature space.\n")
+cat("7. In THIS run, the features that differ most between flagged and normal\n")
+cat("   patients are:", paste(top_shift_feats, collapse = ", "), "(computed above).\n")
+cat("   Heart disease patients were flagged", disease_anomaly$heart_disease_pct,
+    "% of the time vs", disease_anomaly$no_disease_pct, "% for others —",
+    ifelse(disease_flagged_more, "more often.\n", "NOT more often.\n"))
+cat("   Unusual is not the same as sick; don't assume the two coincide.\n")
+cat("8. The UMAP plots show WHERE flagged patients sit in a 2D map; check\n")
+cat("   them yourself rather than assuming they lie at cluster edges.\n")
+cat("9. Planting known anomalies (Section 6b) gave precision", round(precision_k, 2),
+    "and recall", round(recall_5pct, 2), "— a sanity check for the detector.\n")
 
 cat("\nWHEN TO USE ISOLATION FOREST:\n")
 cat("  - Fraud/error detection in medical billing or lab data\n")

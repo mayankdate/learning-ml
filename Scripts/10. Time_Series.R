@@ -30,11 +30,21 @@ pacman::p_load(
   dplyr, tidyr, stringr, forcats, tibble, purrr,
   ggplot2, patchwork, scales, viridis,
   forecast,    # ARIMA, ETS, auto.arima, accuracy metrics
-  tseries,     # ADF test for stationarity
-  lubridate    # Date manipulation
+  tseries,     # ADF and KPSS tests for stationarity
+  lubridate,   # Date manipulation
+  here         # here::here() finds the project root (see setwd below)
 )
+# NOTE: the 'forecast' package used here is the long-standing standard, but its
+# author's newer 'fable' / 'fabletools' / 'feasts' family (the "tidyverts") is
+# its modern successor, with a tidyverse-style interface. Same ideas (ARIMA,
+# ETS, STL), different syntax — worth a look once these concepts feel familiar.
 
-setwd(dirname(dirname(rstudioapi::getActiveDocumentContext()$path)))
+# ---- Working directory ----
+# All paths below are relative to the project root (the folder that holds the
+# .Rproj file). here::here() finds that folder from wherever you run the script
+# (RStudio, VS Code, or the command line), unlike rstudioapi, which only works
+# inside RStudio.
+setwd(here::here())
 dir.create("Outputs/Time_Series", showWarnings = FALSE, recursive = TRUE)
 out_dir <- "Outputs/Time_Series"
 
@@ -91,7 +101,10 @@ theme_annotation <- theme(
 #     Most forecasting models REQUIRE stationarity.
 #     A series with a trend or changing variance is non-stationary.
 #     We make it stationary by DIFFERENCING (subtracting the
-#     previous value: y'_t = y_t - y_{t-1}).
+#     previous value: y'_t = y_t - y_{t-1}) to remove a trend, and by
+#     SEASONAL differencing (subtracting the value 12 months earlier,
+#     y_t - y_{t-12}) to remove a repeating yearly pattern. Ordinary
+#     differencing alone does NOT remove seasonality.
 #
 #   AUTOCORRELATION: The correlation of a series with its own past.
 #     "How much does this month's value predict next month's?"
@@ -281,26 +294,53 @@ cat("ACF/PACF plots saved\n")
 #   H1: series is stationary
 #   p < 0.05 → reject H0 → series IS stationary
 # Most raw series with trends are non-stationary.
-adf_raw <- tseries::adf.test(hosp_ts)
-cat("\nADF Test on raw series:\n")
+#
+# CAVEAT 1 — tseries::adf.test() includes a linear TREND term in its
+# regression. So it asks "is this series stationary AROUND A TREND LINE
+# (trend-stationary)?", not "is it stationary as-is?". A series with a steady
+# upward trend plus noise can therefore PASS this test even though its mean
+# clearly changes over time. A trend-stationary series is handled by modelling
+# the trend; a unit-root series is handled by differencing — different cures.
+# CAVEAT 2 — a single test is weak evidence, especially on only 60 points.
+# So we pair it with the KPSS test, whose hypotheses are REVERSED:
+#   KPSS H0: series IS stationary; p < 0.05 -> reject -> NOT stationary.
+# Reading both together:
+#   ADF rejects + KPSS does not reject -> stationary (agreement)
+#   ADF does not reject + KPSS rejects -> non-stationary (agreement)
+#   They disagree                      -> ambiguous; look at the plots too.
+adf_raw  <- tseries::adf.test(hosp_ts)
+kpss_raw <- tseries::kpss.test(hosp_ts, null = "Level")   # stationary around a constant mean
+cat("\nADF Test on raw series (H0: non-stationary; includes a trend term):\n")
 cat("  Test statistic:", round(adf_raw$statistic, 4), "\n")
 cat("  p-value:", round(adf_raw$p.value, 4))
 if (adf_raw$p.value < 0.05) {
-  cat(" — Stationary (can model directly)\n")
+  cat(" — rejects unit root (stationary around a trend)\n")
 } else {
-  cat(" — Non-stationary (needs differencing)\n")
+  cat(" — cannot reject unit root (likely needs differencing)\n")
+}
+cat("KPSS Test on raw series (H0: stationary around a constant):\n")
+cat("  p-value:", round(kpss_raw$p.value, 4))
+if (kpss_raw$p.value < 0.05) {
+  cat(" — rejects stationarity (mean is changing: trend present)\n")
+} else {
+  cat(" — cannot reject stationarity\n")
 }
 
 # Difference the series (remove trend) and test again
 hosp_diff <- diff(hosp_ts)
 adf_diff  <- tseries::adf.test(hosp_diff)
-cat("ADF Test after differencing:\n")
-cat("  p-value:", round(adf_diff$p.value, 4))
-if (adf_diff$p.value < 0.05) {
-  cat(" — Stationary after 1 differencing\n")
-} else {
-  cat(" — Still non-stationary\n")
-}
+kpss_diff <- tseries::kpss.test(hosp_diff, null = "Level")
+cat("ADF Test after first differencing: p =", round(adf_diff$p.value, 4),
+    "| KPSS p =", round(kpss_diff$p.value, 4), "\n")
+# Note: first differencing removes the trend but NOT the 12-month seasonal
+# cycle — the seasonal pattern is still there in hosp_diff. Tests designed for
+# trend/unit roots will not tell you about it; the ACF spike at lag 12 does.
+
+# Let the forecast package suggest how much differencing is needed.
+# ndiffs() = how many ordinary differences (KPSS-based); nsdiffs() = how many
+# seasonal differences (based on the strength of the seasonal pattern).
+cat("Suggested ordinary differences (ndiffs):", forecast::ndiffs(hosp_ts, test = "kpss"), "\n")
+cat("Suggested seasonal differences (nsdiffs):", forecast::nsdiffs(hosp_ts), "\n")
 
 
 # ============================================================ #
@@ -374,8 +414,12 @@ cat("  Test:  months", train_end + 1, "-", n_months, "(Jan 2023 – Dec 2023)\n"
 
 # ---- 5a: Fit ARIMA ----
 # auto.arima() searches for the best ARIMA specification
-# using a stepwise algorithm that minimizes AICc.
+# by minimizing AICc.
 # seasonal = TRUE allows seasonal ARIMA terms.
+# stepwise = FALSE means a FULL search over many candidate models rather than
+# the default quick stepwise shortcut — slower, but fine for 48 data points and
+# less likely to miss the best model. approximation = FALSE uses the exact
+# likelihood for every candidate (again: slower, more accurate).
 arima_model <- forecast::auto.arima(hosp_train, seasonal = TRUE,
                                     stepwise = FALSE, approximation = FALSE)
 
@@ -421,7 +465,10 @@ p_arima <- ggplot() +
   geom_point(data = arima_forecast_df, aes(x = date, y = actual),
              color = "#E53935", size = 2) +
   labs(
-    title    = paste0("ARIMA Forecast — ", arima_model),
+    # as.character() on a forecast ARIMA model gives readable text such as
+    # "ARIMA(1,1,0)(0,1,0)[12]". paste0() on the model object itself would paste
+    # the raw list contents (coefficients, residuals...) into the title.
+    title    = paste0("ARIMA Forecast — ", as.character(arima_model)),
     subtitle = "Grey = training data. Blue line = forecast. Red dashed = actual.\nShaded bands = 80% and 95% prediction intervals.",
     x = "Date", y = "Hospitalizations"
   ) +
@@ -637,7 +684,7 @@ cat("ETS improvement over naive:", ets_improvement, "%\n")
 # CRITICAL: Regular K-fold CV doesn't work for time series because
 # it would use future data to predict the past (data leakage).
 #
-# TIME SERIES CV uses an EXPANDING WINDOW:
+# TIME SERIES CV ("rolling origin") with an EXPANDING WINDOW:
 #   Fold 1: Train on months 1-36, test on month 37
 #   Fold 2: Train on months 1-37, test on month 38
 #   Fold 3: Train on months 1-38, test on month 39
@@ -645,14 +692,22 @@ cat("ETS improvement over naive:", ets_improvement, "%\n")
 #   Each fold adds one more training month, always predicts
 #   the NEXT unseen month. This respects temporal order.
 
-# Use tsCV from forecast package for 1-step-ahead cross-validation
+# Use tsCV from forecast package for 1-step-ahead cross-validation.
+# Two different arguments control the training window, and they are easy to mix up:
+#   initial = 36 -> the FIRST forecast uses the first 36 months; after that the
+#                   training set keeps GROWING (expanding window). This is what
+#                   the description above promises.
+#   window  = 36 -> every fold uses only the most recent 36 months (a ROLLING /
+#                   sliding window of fixed length). Older data drops off.
+# We use initial = 36 (expanding). Use window = 36 if you believe old data
+# become irrelevant (e.g. practice patterns changed).
 arima_cv_errors <- forecast::tsCV(hosp_ts, forecastfunction = function(y, h) {
   forecast::forecast(forecast::auto.arima(y, seasonal = TRUE), h = h)
-}, h = 1, window = 36)  # Minimum training window of 36 months
+}, h = 1, initial = 36)  # Minimum of 36 months before the first forecast
 
 ets_cv_errors <- forecast::tsCV(hosp_ts, forecastfunction = function(y, h) {
   forecast::forecast(forecast::ets(y), h = h)
-}, h = 1, window = 36)
+}, h = 1, initial = 36)
 
 # Compute CV RMSE (ignoring NAs from the initial window)
 arima_cv_rmse <- round(sqrt(mean(arima_cv_errors^2, na.rm = TRUE)), 2)
@@ -752,7 +807,9 @@ cat("    Past values predict future values (autocorrelation).\n")
 cat("2.  Three key components: TREND (direction), SEASONALITY (repeating\n")
 cat("    pattern), and NOISE (random variation). STL separates them.\n")
 cat("3.  STATIONARITY means the series' statistics don't change over time.\n")
-cat("    Most models require it. Differencing removes trends.\n")
+cat("    Most models require it. Differencing removes trends; seasonal\n")
+cat("    differencing (lag 12) removes a yearly cycle. ADF here includes a\n")
+cat("    trend term, so pair it with KPSS (opposite H0) or ndiffs()/nsdiffs().\n")
 cat("4.  ARIMA models autocorrelation: current values depend on past values\n")
 cat("    (AR) and past errors (MA). auto.arima() picks the best specification.\n")
 cat("5.  ETS (Exponential Smoothing) decomposes into error + trend + seasonal.\n")

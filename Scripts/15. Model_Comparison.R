@@ -26,10 +26,18 @@ gc()
 pacman::p_load(
   dplyr, tidyr, stringr, forcats, tibble, purrr,
   ggplot2, patchwork, scales,
-  pROC, kableExtra
+  pROC,
+  ggrepel,   # Non-overlapping text labels (used in the precision-recall plot)
+  caret,     # createDataPartition() to rebuild the same test split as Scripts 01-06
+  here
 )
 
-setwd(dirname(dirname(rstudioapi::getActiveDocumentContext()$path)))
+# ---- Working directory ----
+# All paths below are relative to the project root (the folder that holds the
+# .Rproj file). here::here() finds that folder from wherever you run the script
+# (RStudio, VS Code, or the command line), unlike rstudioapi, which only works
+# inside RStudio.
+setwd(here::here())
 dir.create("Outputs/Model_Comparison", showWarnings = FALSE, recursive = TRUE)
 out_dir <- "Outputs/Model_Comparison"
 
@@ -149,6 +157,19 @@ for (m in model_registry) {
 
 n_models <- length(all_results)
 cat("\nLoaded", n_models, "model results and", length(all_preds), "prediction sets\n")
+
+# ---- Which models were NOT found? ----
+# A model is skipped (not an error) if its script has not been run yet.
+# We print the gaps so a missing bar on a plot is never a mystery.
+registry_names <- vapply(model_registry, function(m) m$name, character(1))
+missing_results <- setdiff(registry_names, names(all_results))
+missing_preds   <- setdiff(registry_names, names(all_preds))
+if (length(missing_results) > 0) {
+  cat("Missing RESULTS (run the matching script first):", paste(missing_results, collapse = ", "), "\n")
+}
+if (length(missing_preds) > 0) {
+  cat("Missing test PREDICTIONS (no ROC curve for):", paste(missing_preds, collapse = ", "), "\n")
+}
 
 if (n_models == 0) {
   stop("No model results found. Run the individual scripts (01-12) first.")
@@ -290,6 +311,77 @@ ggsave(file.path(out_dir, "02_roc_overlay.png"), p_roc,
        width = 12, height = 9, dpi = 150, bg = "white")
 
 
+# ---- 3b2: How Sure Are We? Bootstrap Confidence Intervals on Test AUC ----
+# A test AUC is ONE number from ONE split of ONE finite test set. Had we
+# drawn slightly different test patients, it would have come out a bit
+# different. A BOOTSTRAP shows by how much: resample the test patients
+# with replacement many times, recompute AUC each time, and look at the
+# middle 95% of the results (the "confidence interval", CI).
+#
+# HOW TO READ IT: if two models' intervals overlap heavily, the data
+# cannot tell them apart. A gap of ~0.001-0.01 AUC between models on a
+# single split is NOISE, not a real ranking. (Strictly, models scored on
+# the SAME patients deserve a paired test, e.g. pROC::roc.test(); the
+# overlap check here is a simple, conservative first look.)
+set.seed(42)
+auc_ci_list <- list()
+for (model_name in names(all_preds)) {
+  probs <- all_preds[[model_name]]
+  if (length(probs) != length(test_y)) next
+  roc_obj <- pROC::roc(test_y, probs, quiet = TRUE)
+  ci <- as.numeric(pROC::ci.auc(roc_obj, method = "bootstrap", boot.n = 1000,
+                                conf.level = 0.95))
+  auc_ci_list[[model_name]] <- tibble(model_name = model_name,
+                                      auc_lo = ci[1], auc_mid = ci[2], auc_hi = ci[3])
+}
+auc_ci <- dplyr::bind_rows(auc_ci_list)
+
+if (nrow(auc_ci) > 0) {
+  cat("\n=== TEST AUC WITH 95% BOOTSTRAP CONFIDENCE INTERVALS ===\n")
+  print(as.data.frame(auc_ci %>% dplyr::arrange(dplyr::desc(auc_mid)) %>%
+                        dplyr::mutate(dplyr::across(where(is.numeric), ~round(., 3)))))
+
+  p_auc_ci <- auc_ci %>%
+    dplyr::mutate(model_name = forcats::fct_reorder(model_name, auc_mid)) %>%
+    ggplot(aes(x = auc_mid, y = model_name)) +
+    geom_point(size = 3.5, color = "#1565C0") +
+    geom_errorbar(aes(xmin = auc_lo, xmax = auc_hi), orientation = "y",
+                  width = 0.25, color = "#1565C0") +
+    labs(
+      title    = "Test AUC with 95% Bootstrap Confidence Intervals",
+      subtitle = "Overlapping intervals = the test set cannot separate those models.\nA ~0.001-0.01 AUC difference on one split is noise.",
+      x = "Test AUC", y = NULL
+    ) +
+    theme_ml
+
+  print(p_auc_ci)
+  ggsave(file.path(out_dir, "02b_auc_confidence_intervals.png"), p_auc_ci,
+         width = 10, height = 6.5, dpi = 150, bg = "white")
+}
+
+# ---- 3b3: Precision-Recall AUC (Average Precision) ----
+# With ~6% prevalence, ROC-AUC can look comfortable because it counts the
+# huge pool of true negatives. PR-AUC (here: "average precision") ignores
+# true negatives and asks: as we flag more patients, how many flagged
+# patients are truly sick? A model that ranks at random scores about the
+# prevalence (~0.06) here, NOT 0.5, so read PR-AUC against that baseline.
+average_precision <- function(truth01, prob) {
+  o <- order(prob, decreasing = TRUE)
+  y <- truth01[o]
+  precision_at_hits <- cumsum(y)[y == 1] / which(y == 1)  # precision each time we hit a true case
+  mean(precision_at_hits)
+}
+pr_auc_tbl <- tibble(
+  model_name = names(all_preds),
+  pr_auc = vapply(all_preds, function(p) {
+    if (length(p) != length(test_y)) NA_real_ else average_precision(test_y, p)
+  }, numeric(1))
+) %>% dplyr::arrange(dplyr::desc(pr_auc))
+cat("\n=== TEST PR-AUC (average precision; random baseline =",
+    round(mean(test_y), 3), ") ===\n")
+print(as.data.frame(pr_auc_tbl %>% dplyr::mutate(pr_auc = round(pr_auc, 4))))
+
+
 # ---- 3c: Overfitting Check — Train vs Test AUC ----
 overfit_df <- results_table %>%
   dplyr::filter(!is.na(train_auc) & !is.na(auc)) %>%
@@ -329,15 +421,17 @@ if (nrow(cv_df) > 0) {
   
   p_cv <- ggplot(cv_df, aes(x = cv_auc_mean, y = model_name)) +
     geom_point(size = 4, color = "#1565C0") +
-    geom_errorbarh(aes(xmin = cv_auc_mean - cv_auc_sd,
-                       xmax = cv_auc_mean + cv_auc_sd),
-                   height = 0.3, color = "#1565C0") +
+    # geom_errorbarh() is deprecated; geom_errorbar(orientation = "y")
+    # draws the same horizontal bars with the modern ggplot2 API.
+    geom_errorbar(aes(xmin = cv_auc_mean - cv_auc_sd,
+                      xmax = cv_auc_mean + cv_auc_sd),
+                  orientation = "y", width = 0.3, color = "#1565C0") +
     geom_text(aes(label = paste0(round(cv_auc_mean, 3), " ± ", round(cv_auc_sd, 3))),
               hjust = -0.2, size = 3.5) +
     scale_x_continuous(expand = expansion(mult = c(0.02, 0.15))) +
     labs(
       title    = "Cross-Validation AUC — Mean ± SD",
-      subtitle = "Error bars = 1 SD across CV folds. Shorter bars = more stable.\nHigh mean + short bar = reliably good model.",
+      subtitle = "Error bars = 1 SD across CV folds (a rough guide only: with 3-5 folds the SD itself is noisy,\nand folds overlap, so small differences in bar length are not evidence of stability).",
       x = "CV AUC (mean ± SD)", y = NULL
     ) +
     theme_ml
@@ -517,14 +611,16 @@ cat("4.  SINGLE DECISION TREES underperform but provide unmatched\n")
 cat("    interpretability. Use them for explanation, not prediction.\n")
 cat("5.  NEURAL NETWORKS on tabular data rarely beat XGBoost.\n")
 cat("    They shine on images, text, and sequences instead.\n")
-cat("6.  ENSEMBLES (Super Learner) can squeeze out a small extra\n")
-cat("    improvement by combining diverse models. Worth it when\n")
-cat("    every fraction of AUC matters.\n")
+cat("6.  ENSEMBLES (Super Learner) can sometimes add a small improvement\n")
+cat("    by combining diverse models. Check the bootstrap CIs above:\n")
+cat("    if they overlap with the best single model, the gain is not\n")
+cat("    distinguishable from noise.\n")
 cat("7.  OVERFITTING is visible in the train-vs-test comparison.\n")
 cat("    Models with large gaps (train >> test) memorized training\n")
 cat("    data. Regularization and CV prevent this.\n")
-cat("8.  CV STABILITY matters as much as raw performance. A model\n")
-cat("    with AUC 0.82 ± 0.01 is more trustworthy than 0.83 ± 0.05.\n")
+cat("8.  CV spread is worth a glance: a model whose folds vary wildly\n")
+cat("    is less predictable. But SD from only 3-5 folds is itself a\n")
+cat("    noisy estimate, so treat it as a hint, not a ranking.\n")
 cat("9.  With ~6% disease prevalence, PRECISION is naturally low —\n")
 cat("    most flagged patients won't have heart disease. This is\n")
 cat("    normal for rare-event prediction, not a model failure.\n")

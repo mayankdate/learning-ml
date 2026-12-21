@@ -25,10 +25,16 @@ pacman::p_load(
   ggplot2, patchwork, scales, viridis,
   caret,     # Train/test split, CV
   pROC,      # ROC curves and AUC
-  broom      # Tidy model output
+  broom,     # Tidy model output
+  here       # Finds the project root folder (see Working directory below)
 )
 
-setwd(dirname(dirname(rstudioapi::getActiveDocumentContext()$path)))
+# ---- Working directory ----
+# All paths below are relative to the project root (the folder that holds the
+# .Rproj file). here::here() finds that folder from wherever you run the script
+# (RStudio, VS Code, or the command line), unlike rstudioapi, which only works
+# inside RStudio.
+setwd(here::here())
 dir.create("Outputs/Logistic_Regression", showWarnings = FALSE, recursive = TRUE)
 out_dir <- "Outputs/Logistic_Regression"
 
@@ -139,18 +145,26 @@ cat("Train HD rate:", round(mean(train_df[[target]]) * 100, 1), "%",
 # affect coefficients — but we'll scale anyway for clean interpretation.
 
 # Set meaningful reference levels for factors
+# WHY ordered = FALSE: the data script stores education, smoking_status and alcohol_use
+# as ORDERED factors, and factor() keeps that "ordered" flag unless told otherwise.
+# glm() then uses polynomial contrasts and reports coefficients called .L, .Q, .C
+# (linear / quadratic / cubic trend) instead of "Current vs Never". Turning the flag
+# off gives the usual dummy variables, so the reference levels below are real.
 train_df <- train_df %>%
   dplyr::mutate(
     sex            = relevel(factor(sex), ref = "Female"),
     race           = relevel(factor(race), ref = "White"),
     education      = factor(education,
-                            levels = c("Less than HS", "High School", "Some College", "Bachelor's", "Graduate")
+                            levels = c("Less than HS", "High School", "Some College", "Bachelor's", "Graduate"),
+                            ordered = FALSE   # ordered = FALSE gives ordinary "level vs reference" dummies
     ),
     smoking_status = factor(smoking_status,
-                            levels = c("Never", "Former", "Current")
+                            levels = c("Never", "Former", "Current"),
+                            ordered = FALSE
     ),
     alcohol_use    = factor(alcohol_use,
-                            levels = c("None", "Light", "Moderate", "Heavy")
+                            levels = c("None", "Light", "Moderate", "Heavy"),
+                            ordered = FALSE
     )
   )
 
@@ -160,13 +174,16 @@ test_df <- test_df %>%
     sex            = relevel(factor(sex), ref = "Female"),
     race           = relevel(factor(race), ref = "White"),
     education      = factor(education,
-                            levels = c("Less than HS", "High School", "Some College", "Bachelor's", "Graduate")
+                            levels = c("Less than HS", "High School", "Some College", "Bachelor's", "Graduate"),
+                            ordered = FALSE   # ordered = FALSE gives ordinary "level vs reference" dummies
     ),
     smoking_status = factor(smoking_status,
-                            levels = c("Never", "Former", "Current")
+                            levels = c("Never", "Former", "Current"),
+                            ordered = FALSE
     ),
     alcohol_use    = factor(alcohol_use,
-                            levels = c("None", "Light", "Moderate", "Heavy")
+                            levels = c("None", "Light", "Moderate", "Heavy"),
+                            ordered = FALSE
     )
   )
 
@@ -225,6 +242,13 @@ cat("AIC:", round(fit_logistic$aic, 1), "\n")
 #   With ~6% prevalence, OR ≈ risk ratio (they're close when the outcome is rare).
 #   At higher prevalence, an OR of 2.0 doesn't mean "twice the probability."
 #
+# ABOUT THE CONFIDENCE INTERVALS: broom::tidy(conf.int = TRUE) builds profile-likelihood
+# intervals (it calls confint() on the glm), which re-fit the model to find the range of
+# values that are plausible. The simpler "Wald" interval is just estimate +/- 1.96 x
+# standard error. The two are usually close with 18,000+ rows, but they can differ for
+# rare categories or small samples; the profile version is generally more accurate.
+# The p-values in the table are Wald p-values (from the z statistic).
+#
 # p-value < 0.05 = "statistically significant" — we're confident this
 # association isn't just random noise in the data.
 
@@ -259,7 +283,9 @@ p_coefs <- coef_table %>%
   ggplot(aes(x = odds_ratio, y = term, color = significant)) +
   geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
   geom_point(size = 3) +
-  geom_errorbarh(aes(xmin = or_lower, xmax = or_upper), height = 0.2) +
+  # geom_errorbarh() was retired in ggplot2 3.5; horizontal bars are now
+  # geom_errorbar() with orientation = "y" (the interval runs along the x axis).
+  geom_errorbar(aes(xmin = or_lower, xmax = or_upper), orientation = "y", width = 0.2) +
   scale_color_manual(values = c("Yes" = "#F44336", "No" = "grey60")) +
   labs(
     title    = "Odds Ratios — Logistic Regression for Heart Disease",
@@ -323,11 +349,12 @@ p_prob_dist <- tibble(
 ) %>%
   ggplot(aes(x = probability, fill = actual)) +
   geom_histogram(bins = 50, alpha = 0.7, position = "identity") +
-  geom_vline(xintercept = 0.5, linetype = "dashed", color = "black", linewidth = 0.8) +
+  # (No 0.5 line here on purpose: with ~6% prevalence almost nobody scores near 0.5,
+  # so a 0.5 cut-off would be misleading. We choose a sensible threshold in Section 5B.)
   scale_fill_manual(values = c("No HD" = "#2196F3", "Has HD" = "#F44336")) +
   labs(
     title    = "Distribution of Predicted Probabilities (Test Set)",
-    subtitle = "Good separation = model can distinguish cases from non-cases | Dashed line = 0.5 threshold",
+    subtitle = "Good separation = model can distinguish cases from non-cases",
     x = "Predicted P(Heart Disease)", y = "Count", fill = "Actual Status"
   ) +
   theme_ml
@@ -403,12 +430,20 @@ cat("\nAUC:", auc_val, "\n")
 #   and avoiding false alarms.
 #   pROC::coords() finds this automatically from the ROC object.
 
-optimal_coords    <- pROC::coords(roc_obj, "best", ret = c("threshold", "sensitivity", "specificity"))
-optimal_threshold <- optimal_coords$threshold
+# IMPORTANT: we choose the threshold on the TRAINING predictions, not the test set.
+# If we searched for the best threshold on the test set and then reported precision,
+# recall and F1 on that SAME test set, the test answers would leak into our decision
+# and the scores would look better than they really are. Logistic regression is a
+# simple model that barely memorises its training data, so training predictions are an
+# acceptable basis here (for flexible models, later scripts use out-of-fold / out-of-bag
+# predictions instead). The threshold is then FIXED and simply applied to the test set.
+train_roc_thr     <- pROC::roc(train_df[[target]], train_probs, quiet = TRUE)
+optimal_coords    <- pROC::coords(train_roc_thr, "best", ret = c("threshold", "sensitivity", "specificity"))
+optimal_threshold <- optimal_coords$threshold[1]   # [1] in case of ties
 
-cat("Optimal threshold (Youden's J):", round(optimal_threshold, 3), "\n")
-cat("At this threshold — Sensitivity:", round(optimal_coords$sensitivity, 3),
-    "| Specificity:", round(optimal_coords$specificity, 3), "\n")
+cat("Optimal threshold (Youden's J, chosen on TRAINING data):", round(optimal_threshold, 3), "\n")
+cat("At this threshold on training data — Sensitivity:", round(optimal_coords$sensitivity[1], 3),
+    "| Specificity:", round(optimal_coords$specificity[1], 3), "\n")
 cat("Sensitivity = % of HD patients correctly caught\n")
 cat("Specificity = % of healthy patients correctly cleared\n")
 
@@ -506,7 +541,7 @@ ggsave(file.path(out_dir, "04_confusion_matrix.png"), p_confusion,
 #     but precision drops (more false alarms)
 #   - As threshold INCREASES: precision goes up (fewer false alarms)
 #     but recall drops (miss more cases)
-#   - The optimal threshold (vertical dashed line) is where Youden's J
+#   - The chosen threshold (vertical dashed line, picked on training data) is where Youden's J
 #     balances both. Whether that's actually optimal depends on clinical
 #     priorities: missing a case (false negative) costs more than a
 #     false alarm in most medical settings.
@@ -545,6 +580,65 @@ p_pr_tradeoff <- threshold_metrics %>%
 print(p_pr_tradeoff)
 ggsave(file.path(out_dir, "05_precision_recall_tradeoff.png"), p_pr_tradeoff,
        width = 10, height = 6, dpi = 150, bg = "white")
+
+
+# ---- 5E: Calibration — Are the Probabilities Trustworthy? ----
+# AUC only asks "does the model RANK sick people above healthy ones?". For a RISK
+# model we also need the numbers themselves to be right: if the model says "10% risk"
+# for a group of patients, about 10% of them should actually have heart disease.
+# That property is called CALIBRATION.
+#
+# CALIBRATION PLOT: sort test patients by predicted risk, cut them into 10 equal-sized
+#   groups (deciles), and for each group compare
+#     x = the average predicted probability
+#     y = the share of patients who really had heart disease
+#   Points on the diagonal = perfectly calibrated.
+#   Above the diagonal = the model UNDER-estimates risk; below = it OVER-estimates.
+#
+# BRIER SCORE: the average squared gap between the predicted probability and the
+#   actual 0/1 outcome. Lower is better; 0 is perfect. A useless model that predicts
+#   the overall prevalence for everyone scores prev * (1 - prev), so we compare to that.
+
+y_test <- test_df[[target]]
+
+calib_df <- tibble(prob = test_probs, actual = y_test) %>%
+  dplyr::mutate(decile = dplyr::ntile(prob, 10)) %>%
+  dplyr::group_by(decile) %>%
+  dplyr::summarise(
+    mean_predicted = mean(prob),
+    observed_rate  = mean(actual),
+    n              = dplyr::n(),
+    .groups = "drop"
+  )
+
+brier_score     <- mean((test_probs - y_test)^2)
+brier_reference <- mean(y_test) * (1 - mean(y_test))   # "predict the average for everyone"
+brier_skill     <- 1 - brier_score / brier_reference   # >0 means better than that baseline
+
+cat("\n--- Calibration (test set) ---\n")
+print(calib_df %>% dplyr::mutate(dplyr::across(c(mean_predicted, observed_rate), ~ round(.x, 3))))
+cat("Brier score:", round(brier_score, 4),
+    "| Reference (always predict prevalence):", round(brier_reference, 4),
+    "| Brier skill score:", round(brier_skill, 3), "\n")
+cat("Points near the diagonal = the model's probabilities can be read as real risks.\n")
+
+p_calib <- ggplot(calib_df, aes(x = mean_predicted, y = observed_rate)) +
+  geom_abline(linetype = "dashed", color = "grey50") +
+  geom_line(color = "#5C6BC0", linewidth = 1) +
+  geom_point(size = 3, color = "#5C6BC0") +
+  labs(
+    title    = "Calibration Plot — Logistic Regression (Test Set)",
+    subtitle = paste0("Each point = 10% of patients | Brier score = ", round(brier_score, 4),
+                      " (reference ", round(brier_reference, 4), ")"),
+    x = "Mean predicted probability", y = "Observed heart disease rate"
+  ) +
+  scale_x_continuous(labels = scales::percent) +
+  scale_y_continuous(labels = scales::percent) +
+  theme_ml
+
+print(p_calib)
+ggsave(file.path(out_dir, "09_calibration.png"), p_calib,
+       width = 7, height = 6, dpi = 150, bg = "white")
 
 
 # ============================================================ #
@@ -628,11 +722,14 @@ age_grid$pred_prob <- predict(fit_logistic, newdata = age_grid, type = "response
 
 p_age_effect <- ggplot(age_grid, aes(x = age, y = pred_prob)) +
   geom_line(color = "#F44336", linewidth = 1.3) +
-  geom_hline(yintercept = 0.5, linetype = "dashed", color = "grey50") +
-  scale_y_continuous(labels = scales::percent, limits = c(0, 1)) +
+  # Dashed line = the decision threshold from Section 5B (NOT 0.5). With ~6% prevalence
+  # a 0.5 line would sit far above almost every prediction and suggest nobody is "high
+  # risk"; the threshold we actually use for flagging patients is much lower.
+  geom_hline(yintercept = optimal_threshold, linetype = "dashed", color = "grey50") +
+  scale_y_continuous(labels = scales::percent) +
   labs(
     title    = "Predicted Heart Disease Probability by Age",
-    subtitle = "All other features held at median/reference. Shows the S-curve (sigmoid) shape.",
+    subtitle = "All other features held at median/reference. Dashed line = decision threshold (Section 5B).",
     x = "Age", y = "P(Heart Disease)"
   ) +
   theme_ml
@@ -657,11 +754,11 @@ sbp_grid$pred_prob <- predict(fit_logistic, newdata = sbp_grid, type = "response
 
 p_sbp_effect <- ggplot(sbp_grid, aes(x = sbp, y = pred_prob)) +
   geom_line(color = "#2196F3", linewidth = 1.3) +
-  geom_hline(yintercept = 0.5, linetype = "dashed", color = "grey50") +
-  scale_y_continuous(labels = scales::percent, limits = c(0, 1)) +
+  geom_hline(yintercept = optimal_threshold, linetype = "dashed", color = "grey50") +
+  scale_y_continuous(labels = scales::percent) +
   labs(
     title    = "Predicted Heart Disease Probability by Systolic BP",
-    subtitle = "Age fixed at 55, other features at median/reference.",
+    subtitle = "Age fixed at 55, other features at median/reference. Dashed line = decision threshold.",
     x = "Systolic Blood Pressure (mmHg)", y = "P(Heart Disease)"
   ) +
   theme_ml

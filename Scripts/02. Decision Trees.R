@@ -20,10 +20,17 @@ pacman::p_load(
   pROC,           # ROC curves
   rpart,          # Decision tree algorithm
   rpart.plot,     # Beautiful tree visualizations
-  vip             # Variable importance plots
+  # (vip was removed from CRAN in July 2026 and was never called here, so it is no longer loaded;
+  #  the importance plot below is drawn with ggplot2)
+  here            # Finds the project root folder (see Working directory below)
 )
 
-setwd(dirname(dirname(rstudioapi::getActiveDocumentContext()$path)))
+# ---- Working directory ----
+# All paths below are relative to the project root (the folder that holds the
+# .Rproj file). here::here() finds that folder from wherever you run the script
+# (RStudio, VS Code, or the command line), unlike rstudioapi, which only works
+# inside RStudio.
+setwd(here::here())
 dir.create("Outputs/Decision_Trees", showWarnings = FALSE, recursive = TRUE)
 out_dir <- "Outputs/Decision_Trees"
 
@@ -182,8 +189,9 @@ cat("Data ready — no scaling or encoding needed for trees.\n")
 model_formula <- as.formula(paste(target, "~", paste(features, collapse = " + ")))
 
 # ---- 3A: Grow an Unrestricted Tree ----
-# cp = 0.001 means "keep splitting as long as the improvement
-# is at least 0.1%". This creates a very deep tree.
+# cp = 0.0001 means "keep splitting as long as a split reduces the tree's overall
+# lack of fit (its misclassification error / impurity, measured relative to the
+# one-node tree) by at least 0.01%". That bar is tiny, so this creates a very deep tree.
 # minsplit = 20 means "don't split a node with fewer than 20 patients"
 
 tree_full <- rpart::rpart(
@@ -248,7 +256,9 @@ cat("  This is OVERFITTING — the central problem in ML.\n")
 #
 # HOW DOES IT WORK?
 #   The "complexity parameter" (cp) controls this:
-#   - Each split must improve the model by at least cp
+#   - Each split must reduce the model's overall lack of fit by at least cp,
+#     measured RELATIVE to the lack of fit of the one-node "predict the majority" tree
+#     (so cp = 0.01 means "a split must remove at least 1% of the original error")
 #   - Higher cp = simpler tree (fewer splits)
 #   - Lower cp = more complex tree (more splits)
 #
@@ -463,12 +473,12 @@ roc_df <- tibble(
 )
 
 # Load logistic regression results for comparison (if available)
-logistic_results_path <- "Outputs/05_Logistic_Regression/results_logistic.rds"
+logistic_results_path <- "Outputs/Logistic_Regression/results_logistic.rds"
 has_logistic <- file.exists(logistic_results_path)
 
 if (has_logistic) {
   logistic_results <- readRDS(logistic_results_path)
-  logistic_test_probs <- readRDS("Outputs/05_Logistic_Regression/test_predictions_logistic.rds")
+  logistic_test_probs <- readRDS("Outputs/Logistic_Regression/test_predictions_logistic.rds")
   logistic_roc <- pROC::roc(test_df[[target]], logistic_test_probs, quiet = TRUE)
   logistic_roc_df <- tibble(
     fpr         = 1 - logistic_roc$specificities,
@@ -516,9 +526,15 @@ if (has_logistic) cat("Logistic Regression AUC:", logistic_auc, "\n")
 
 # ---- 7C: Confusion Matrix ----
 
-# Use Youden's J for optimal threshold
-optimal_coords <- pROC::coords(roc_obj, "best", ret = c("threshold", "sensitivity", "specificity"))
-optimal_threshold <- optimal_coords$threshold
+# Use Youden's J for optimal threshold.
+# We pick the threshold from the TRAINING predictions (train_probs) and then apply that
+# fixed value to the test set. Choosing it on the test ROC would let test answers leak
+# into our decision and flatter precision/recall/F1 on that same test set.
+# (The pruned tree is small, so its training probabilities are not wildly over-confident;
+# for the random forest we use out-of-bag predictions instead.)
+train_roc_thr <- pROC::roc(train_df[[target]], train_probs, quiet = TRUE)
+optimal_coords <- pROC::coords(train_roc_thr, "best", ret = c("threshold", "sensitivity", "specificity"))
+optimal_threshold <- optimal_coords$threshold[1]   # [1] in case of ties
 test_pred_class <- ifelse(test_probs >= optimal_threshold, 1, 0)
 
 cm <- table(Actual = test_df[[target]], Predicted = test_pred_class)
@@ -695,6 +711,14 @@ depth_results <- purrr::map_dfr(depth_values, function(d) {
   tibble(max_depth = d, train_auc = train_a, test_auc = test_a, n_leaves = n_leaves)
 })
 
+# The zones on the plot below are DERIVED from these results, not fixed in advance:
+# "best_depth" is the depth with the highest TEST AUC. Shallower trees are labelled
+# too simple and deeper ones as overfitting only in the sense that they are no better
+# on test data than best_depth while (usually) fitting the training data more closely.
+# Real curves are noisy, so treat the boundaries as a guide, not a law.
+best_depth <- depth_results$max_depth[which.max(depth_results$test_auc)]
+cat("\nDepth with highest test AUC:", best_depth, "\n")
+
 p_overfit <- depth_results %>%
   tidyr::pivot_longer(
     cols = c(train_auc, test_auc),
@@ -704,21 +728,20 @@ p_overfit <- depth_results %>%
   ggplot(aes(x = max_depth, y = auc, color = set)) +
   geom_line(linewidth = 1.2) +
   geom_point(size = 3) +
-  # Annotate the three zones
-  annotate("rect", xmin = 0.5, xmax = 3.5, ymin = -Inf, ymax = Inf,
+  # Shade zones relative to the depth with the best test AUC (see best_depth above)
+  annotate("rect", xmin = 0.5, xmax = best_depth, ymin = -Inf, ymax = Inf,
            alpha = 0.08, fill = "#FF9800") +
-  annotate("rect", xmin = 3.5, xmax = 8, ymin = -Inf, ymax = Inf,
-           alpha = 0.08, fill = "#4CAF50") +
-  annotate("rect", xmin = 8, xmax = 31, ymin = -Inf, ymax = Inf,
+  annotate("rect", xmin = best_depth, xmax = max(depth_values) + 1, ymin = -Inf, ymax = Inf,
            alpha = 0.08, fill = "#F44336") +
-  annotate("text", x = 2, y = max(depth_results$train_auc) + 0.005,
-           label = "UNDERFITTING\n(too simple)", color = "#FF9800",
+  geom_vline(xintercept = best_depth, linetype = "dashed", color = "#4CAF50", linewidth = 0.8) +
+  annotate("text", x = (0.5 + best_depth) / 2, y = max(depth_results$train_auc) + 0.005,
+           label = "Possibly too simple", color = "#FF9800",
            fontface = "bold", size = 3.5, vjust = 0) +
-  annotate("text", x = 5.5, y = max(depth_results$train_auc) + 0.005,
-           label = "SWEET SPOT", color = "#4CAF50",
+  annotate("text", x = best_depth, y = max(depth_results$train_auc) + 0.025,
+           label = paste0("Best test AUC\n(depth ", best_depth, ")"), color = "#4CAF50",
            fontface = "bold", size = 3.5, vjust = 0) +
-  annotate("text", x = 17, y = max(depth_results$train_auc) + 0.005,
-           label = "OVERFITTING\n(memorizing noise)", color = "#F44336",
+  annotate("text", x = (best_depth + max(depth_values)) / 2, y = max(depth_results$train_auc) + 0.005,
+           label = "Deeper: memorizing noise?", color = "#F44336",
            fontface = "bold", size = 3.5, vjust = 0) +
   scale_color_manual(values = c("Training" = "#2196F3", "Test (unseen data)" = "#F44336")) +
   labs(
@@ -822,10 +845,12 @@ p_boundary <- ggplot() +
   geom_tile(data = grid_df,
             aes(x = .data[[top2_features[1]]], y = .data[[top2_features[2]]],
                 fill = pred_prob), alpha = 0.6) +
+  # White = the average heart-disease rate (not 0.5): with ~6% prevalence, a 0.5 midpoint
+  # would colour nearly the whole map blue and hide the structure.
   scale_fill_gradient2(low = "#2196F3", mid = "white", high = "#F44336",
-                       midpoint = 0.5, name = "P(Heart Disease)") +
+                       midpoint = mean(train_df[[target]]), name = "P(Heart Disease)") +
   # Actual data points
-  geom_point(data = test_df %>% dplyr::sample_n(min(2000, nrow(test_df))),
+  geom_point(data = {set.seed(42); test_df %>% dplyr::sample_n(min(2000, nrow(test_df)))},  # seed -> same dots every run
              aes(x = .data[[top2_features[1]]], y = .data[[top2_features[2]]],
                  color = factor(heart_disease)),
              alpha = 0.3, size = 0.8) +

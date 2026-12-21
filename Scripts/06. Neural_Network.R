@@ -19,10 +19,15 @@ pacman::p_load(
   dplyr, tidyr, ggplot2, patchwork, pROC, caret,
   nnet,          # Single hidden layer neural network (simple, good for teaching)
   NeuralNetTools, # Visualization of neural network weights and structure
-  scales, forcats, tibble, stringr
+  scales, forcats, tibble, stringr, here
 )
 
-setwd(dirname(dirname(rstudioapi::getActiveDocumentContext()$path)))
+# ---- Working directory ----
+# All paths below are relative to the project root (the folder that holds the
+# .Rproj file). here::here() finds that folder from wherever you run the script
+# (RStudio, VS Code, or the command line), unlike rstudioapi, which only works
+# inside RStudio.
+setwd(here::here())
 dir.create("Outputs/Neural_Network", showWarnings = FALSE, recursive = TRUE)
 out_dir <- "Outputs/Neural_Network"
 
@@ -279,10 +284,19 @@ nn_demo <- nnet::nnet(
   data    = train_nn,
   size    = 10,       # 10 hidden neurons
   decay   = 0.1,      # Moderate regularization
-  maxit   = 100,      # 100 iterations is enough for nnet to converge on this data
+  maxit   = 500,      # Upper limit on iterations; nnet stops early if it converges first
   trace   = FALSE,    # Suppress iteration-by-iteration output
   linout  = FALSE     # FALSE = classification (logistic output)
 )
+
+# DID TRAINING FINISH? nnet reports $convergence:
+#   0 = the optimiser converged (the error stopped improving) -> good.
+#   1 = it hit maxit while still improving -> the network is under-trained
+#       and its results depend on where we happened to stop.
+# A cap of 100 iterations is often too low for ~25 inputs, so we allow 500
+# and CHECK, rather than assuming it was enough.
+cat("Demo model convergence code:", nn_demo$convergence,
+    ifelse(nn_demo$convergence == 0, "(converged)", "(hit maxit - raise it!)"), "\n")
 
 probs_demo <- predict(nn_demo, newdata = test_nn, type = "raw")[, 1]
 roc_demo   <- pROC::roc(test_y, probs_demo, quiet = TRUE)
@@ -314,8 +328,8 @@ cat("Demo model (10 neurons, decay=0.1) — Test AUC:", round(auc(roc_demo), 4),
 #   - decay: regularization strength
 #
 # RUNTIME NOTE: nnet is slow in R. We keep the grid small (6 combos
-# × 5 folds = 30 fits) and cap iterations at 100. This should run
-# in ~2-4 minutes. The teaching point is the SIZE vs DECAY tradeoff,
+# × 5 folds = 30 fits) and cap iterations at 500 (nnet usually stops
+# earlier once converged). The teaching point is the SIZE vs DECAY tradeoff,
 # which is clear even from a small grid.
 # ============================================================ #
 
@@ -335,6 +349,7 @@ cv_control <- caret::trainControl(
   number          = 5,
   classProbs      = TRUE,             # Need probabilities for AUC
   summaryFunction = twoClassSummary,  # Reports ROC (AUC), Sens, Spec
+  savePredictions = "final",          # Keep out-of-fold predictions of the best setting (used for the threshold)
   verboseIter     = TRUE              # Show progress so you know it's working
 )
 
@@ -347,7 +362,7 @@ nn_tuned <- caret::train(
   tuneGrid  = nn_grid,
   trControl = cv_control,
   metric    = "ROC",         # Optimize for AUC
-  maxit     = 100,           # 100 iterations is sufficient for convergence
+  maxit     = 500,           # Upper limit on iterations (see convergence check below)
   trace     = FALSE,
   linout    = FALSE,
   MaxNWts   = 2000           # nnet cap is 1000 by default; raise for larger architectures
@@ -363,6 +378,13 @@ roc_tuned   <- pROC::roc(test_y, probs_tuned, quiet = TRUE)
 
 cat("Tuned model Test AUC:", round(auc(roc_tuned), 4), "\n")
 
+# ---- Did the final network converge? ----
+# caret refits the best setting on ALL training data; that fit is
+# nn_tuned$finalModel. Its $convergence code should be 0 (see above).
+cat("Final tuned network convergence code:", nn_tuned$finalModel$convergence,
+    ifelse(nn_tuned$finalModel$convergence == 0, "(converged)",
+           "(hit maxit - results may be under-trained; raise maxit)"), "\n")
+
 
 # ============================================================ #
 # SECTION 5: EVALUATE — OPTIMAL THRESHOLD
@@ -376,15 +398,35 @@ cat("Tuned model Test AUC:", round(auc(roc_tuned), 4), "\n")
 # Youden's J statistic finds the threshold that maximizes
 # (sensitivity + specificity - 1), balancing detection of disease
 # cases (sensitivity) with avoiding false alarms (specificity).
+#
+# WHERE do we choose the threshold? NOT on the test set. If we picked
+# the cut-off that looks best on the test patients, the test answers
+# would leak into our decisions and flatter every score we report.
+# Instead we use the OUT-OF-FOLD predictions saved by cross-validation:
+# each training patient was scored by a network that never saw him.
+# (Plain training predictions would be too optimistic: a neural net
+# partly memorises the data it was trained on.) We pick the threshold
+# there and apply that one fixed number to the test set.
 # ============================================================ #
 
 # Use the tuned model as our final model
 final_probs <- probs_tuned
 final_roc   <- roc_tuned
 
-optimal_coords <- pROC::coords(final_roc, "best",
-                               ret = c("threshold", "sensitivity", "specificity"))
-optimal_threshold <- optimal_coords$threshold
+oof_nn <- nn_tuned$pred %>%
+  dplyr::filter(size == nn_tuned$bestTune$size, decay == nn_tuned$bestTune$decay) %>%
+  dplyr::arrange(rowIndex)
+oof_roc <- pROC::roc(as.integer(oof_nn$obs == "Yes"), oof_nn$Yes, quiet = TRUE)
+optimal_threshold <- as.numeric(pROC::coords(oof_roc, "best", best.method = "youden",
+                                             ret = "threshold")[1, 1])
+
+# For the plots and printout, show where that fixed threshold lands on
+# the TEST ROC curve (we do not re-optimise it there).
+optimal_coords <- list(
+  threshold   = optimal_threshold,
+  sensitivity = mean(final_probs[test_y == 1] >= optimal_threshold),
+  specificity = mean(final_probs[test_y == 0] <  optimal_threshold)
+)
 
 cat("Optimal threshold (Youden's J):", round(optimal_threshold, 4), "\n")
 cat("  Sensitivity at threshold:", round(optimal_coords$sensitivity, 4),
@@ -460,7 +502,7 @@ prev_models <- list(
   list(name = "Logistic Regression", dir = "Logistic_Regression", file = "test_predictions_logistic.rds"),
   list(name = "Decision Tree",       dir = "Decision_Trees",      file = "test_predictions_tree.rds"),
   list(name = "Random Forest",       dir = "Random_Forest",       file = "test_predictions_rf.rds"),
-  list(name = "XGBoost",             dir = "Boosting",            file = "test_predictions_xgb.rds"),
+  list(name = "XGBoost",             dir = "Boosting",            file = "test_predictions_xgboost.rds"),
   list(name = "KNN",                 dir = "KNN_SVM",             file = "test_predictions_knn.rds"),
   list(name = "SVM",                 dir = "KNN_SVM",             file = "test_predictions_svm.rds")
 )
@@ -791,6 +833,23 @@ grid_2d <- expand.grid(age = age_seq, sbp = sbp_seq)
 # This ensures all factor levels, orderings, and types match perfectly.
 # Then we overwrite age and sbp with our grid values.
 template_row <- train_df[1, features]
+
+# ...but the row's VALUES should describe a TYPICAL patient, not whoever
+# happens to be row 1 (that would draw the map for one specific person,
+# e.g. a current smoker, and mislabel it as "typical"). So we overwrite
+# every feature with the median (numbers) or the most common level
+# (categories) of the training data.
+mode_level <- function(x) names(sort(table(x), decreasing = TRUE))[1]
+for (f in features) {
+  if (is.numeric(train_df[[f]])) {
+    template_row[[f]] <- median(train_df[[f]])
+  } else {
+    # Copy an actual value from the data so the factor keeps its exact
+    # type (some of ours are ORDERED factors, which dummy-code differently
+    # from plain factors).
+    template_row[[f]] <- train_df[[f]][match(mode_level(train_df[[f]]), as.character(train_df[[f]]))]
+  }
+}
 
 # Replicate the template row to match the grid size
 grid_for_dummy <- template_row[rep(1, nrow(grid_2d)), ]

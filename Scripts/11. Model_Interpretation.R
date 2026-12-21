@@ -28,13 +28,19 @@ pacman::p_load(
   dplyr, tidyr, stringr, forcats, tibble, purrr,
   ggplot2, patchwork, scales, viridis,
   caret, pROC,
-  xgboost,           # Train the model we'll interpret
-  SHAPforxgboost,    # SHAP values for XGBoost
-  pdp,               # Partial dependence plots
-  lime                # Local Interpretable Model-agnostic Explanations
+  xgboost,           # Train the model we'll interpret (also computes SHAP values)
+  shapviz,           # Plots for SHAP values (beeswarm, dependence, waterfall)
+  pdp,               # Partial dependence / ICE curves
+  lime,              # Local Interpretable Model-agnostic Explanations
+  here               # here::here() finds the project root (see setwd below)
 )
 
-setwd(dirname(dirname(rstudioapi::getActiveDocumentContext()$path)))
+# ---- Working directory ----
+# All paths below are relative to the project root (the folder that holds the
+# .Rproj file). here::here() finds that folder from wherever you run the script
+# (RStudio, VS Code, or the command line), unlike rstudioapi, which only works
+# inside RStudio.
+setwd(here::here())
 dir.create("Outputs/Model_Interpretation", showWarnings = FALSE, recursive = TRUE)
 out_dir <- "Outputs/Model_Interpretation"
 
@@ -75,15 +81,18 @@ col_good <- "#4CAF50"
 #      "Which features matter most OVERALL?"
 #      One bar chart. Quick overview. Doesn't explain individual patients.
 #
-#   2. PARTIAL DEPENDENCE PLOTS (Global)
+#   2. PARTIAL DEPENDENCE PLOTS (Global) + ICE curves
 #      "How does the model's prediction change as ONE feature varies?"
-#      Shows the average effect. Doesn't show individual variation.
+#      PDP shows the AVERAGE effect; ICE curves show each patient's own
+#      line, so you can see individual variation the average hides.
 #
 #   3. SHAP VALUES (Global + Local)
 #      "For EACH patient, how much did EACH feature push the
 #       prediction up or down?"
-#      The gold standard. Explains both the model overall AND
-#      individual predictions. Computationally expensive.
+#      The most widely used method. Explains both the model overall AND
+#      individual predictions. For tree models (like XGBoost) the exact
+#      'TreeSHAP' algorithm is FAST; it is the general model-agnostic
+#      versions (KernelSHAP) that are slow.
 #
 #   4. LIME (Local only)
 #      "For THIS ONE patient, what's a simple explanation?"
@@ -191,6 +200,11 @@ cat("Now we dissect this model.\n\n")
 #
 # GAIN is usually the most informative — it measures how much each
 # feature actually improves predictions when the model uses it.
+# CAUTION: these built-in scores describe how the model was BUILT (on training
+# data), and they favour features with many distinct values (continuous ones
+# get more chances to split). Section 3b adds PERMUTATION importance, which
+# instead measures how much the model's accuracy on HELD-OUT data drops when a
+# feature is scrambled — a more honest "does the model really need this?" test.
 
 # ---- 3a: XGBoost Built-in Importance ----
 imp_matrix <- xgboost::xgb.importance(model = xgb_model)
@@ -227,6 +241,47 @@ ggsave(file.path(out_dir, "01_feature_importance.png"), p_imp,
        width = 10, height = 7, dpi = 150, bg = "white")
 
 
+# ---- 3b: Permutation Importance (on the TEST set) ----
+# Idea: scramble ONE feature across test patients (breaking its link to the
+# outcome) and see how much the test AUC falls. A big drop = the model truly
+# relies on that feature. Dummy columns belonging to one factor (e.g. all the
+# smoking_status columns) are scrambled TOGETHER, using the same shuffled
+# row order, so the dummies stay consistent with each other.
+perm_importance <- function(model, X, y, feature_names, n_repeats = 5) {
+  base_auc <- as.numeric(pROC::auc(pROC::roc(y, predict(model, X), quiet = TRUE)))
+  purrr::map_dfr(feature_names, function(f) {
+    cols <- which(startsWith(colnames(X), f))   # all columns that belong to feature f
+    drops <- replicate(n_repeats, {
+      Xp <- X
+      shuffled <- sample(nrow(X))                # one shuffle shared by all of f's columns
+      Xp[, cols] <- X[shuffled, cols]
+      base_auc - as.numeric(pROC::auc(pROC::roc(y, predict(model, Xp), quiet = TRUE)))
+    })
+    tibble(feature = f, auc_drop = mean(drops), sd = sd(drops))
+  }) %>% dplyr::arrange(dplyr::desc(auc_drop))
+}
+
+set.seed(42)
+perm_imp <- perm_importance(xgb_model, test_matrix, test_y, features)
+cat("\nPermutation importance (AUC drop on test set when feature is scrambled):\n")
+print(as.data.frame(perm_imp))
+
+p_perm <- ggplot(perm_imp, aes(x = auc_drop, y = forcats::fct_reorder(feature, auc_drop))) +
+  geom_col(fill = "#00897B", width = 0.7) +
+  geom_errorbar(aes(xmin = auc_drop - sd, xmax = auc_drop + sd),
+                orientation = "y", width = 0.3, color = "grey30") +
+  labs(
+    title    = "Permutation Importance (Test Set)",
+    subtitle = "How much does test AUC fall when one feature is scrambled?\nBars near 0 = the model barely needs that feature. Whiskers = +/- 1 SD over repeats.",
+    x = "Drop in AUC", y = NULL
+  ) +
+  theme_ml
+
+print(p_perm)
+ggsave(file.path(out_dir, "01b_permutation_importance.png"), p_perm,
+       width = 10, height = 7, dpi = 150, bg = "white")
+
+
 # ============================================================ #
 # SECTION 4: SHAP VALUES
 # ============================================================ #
@@ -236,50 +291,83 @@ ggsave(file.path(out_dir, "01_feature_importance.png"), p_imp,
 #   "How much did THIS feature push THIS patient's prediction
 #    away from the average prediction?"
 #
-#   Example: Average prediction = 6% (baseline heart disease rate).
-#   For patient #42:
-#     age SHAP = +0.15 → being 78 pushed the prediction UP by 15%
-#     smoking SHAP = +0.08 → being a current smoker pushed it UP
-#     income SHAP = -0.02 → having high income pushed it DOWN slightly
-#     Sum of all SHAP values + baseline = final prediction
+#   IMPORTANT — THE UNITS: for a binary:logistic XGBoost model, SHAP values
+#   are in LOG-ODDS units (the scale the trees add up on before the final
+#   probability is computed), NOT in probability. A SHAP value of +0.15 does
+#   NOT mean "+15 percentage points"; it means "+0.15 on the log-odds scale".
+#   The conversion to probability is non-linear (probability = 1/(1+exp(-x))),
+#   so the same SHAP value moves a 2% risk by a little and a 50% risk by more.
 #
-# WHY SHAP IS THE GOLD STANDARD:
+#   Example (log-odds): baseline = -2.8 (about a 6% heart disease rate).
+#   For patient #42:
+#     age SHAP = +1.2 → being 78 pushed the log-odds UP by 1.2
+#     smoking SHAP = +0.4 → being a current smoker pushed it UP
+#     income SHAP = -0.1 → high income pushed it DOWN slightly
+#     baseline + all SHAP values = final log-odds = -2.8+1.2+0.4-0.1+... 
+#     Then convert once at the end: probability = plogis(final log-odds).
+#   (We verify this arithmetic on real patients in Section 4a.)
+#
+# WHY SHAP IS SO POPULAR:
 #   - Explains BOTH global patterns and individual predictions
 #   - Mathematically grounded (Shapley values from game theory)
-#   - Additive: SHAP values sum to the prediction
+#   - Additive: SHAP values sum to the prediction (on the log-odds scale)
 #   - Consistent: if a feature contributes more, its SHAP is larger
+#   - For tree models, TreeSHAP computes exact values QUICKLY (seconds for
+#     thousands of patients). Only model-agnostic SHAP (KernelSHAP) is slow.
+#
+# WHAT SHAP IS NOT (read this before showing anyone a SHAP plot):
+#   - NOT causal. SHAP describes how the MODEL uses features, not what would
+#     happen to a real patient if you changed a feature. "Smoking raised this
+#     patient's score" does not mean quitting would lower their actual risk.
+#   - Correlated features share credit. If age and blood pressure move
+#     together, the model may lean on either; SHAP splits the credit between
+#     them in a way that depends on the model, so one feature's SHAP can look
+#     small just because a correlated feature absorbed its signal.
 #
 # TWO VIEWS:
 #   Summary plot: shows distribution of SHAP values across ALL patients
 #   Waterfall plot: explains ONE patient's prediction step by step
 
 # ---- 4a: Compute SHAP Values ----
-# Use a subsample for speed (SHAP is computationally expensive)
+# XGBoost has TreeSHAP built in: predict(..., predcontrib = TRUE) returns one
+# column of SHAP values per feature, plus a final baseline column ("(Intercept)" in xgboost 3.x, "BIAS" before)
+# (the model's average output, in log-odds). We use 2,000 test patients; this
+# runs in about a second because TreeSHAP is fast for tree models.
 set.seed(42)
-shap_sample_idx <- sample(1:nrow(test_matrix), min(500, nrow(test_matrix)))
+shap_sample_idx <- sample(1:nrow(test_matrix), min(2000, nrow(test_matrix)))
+X_shap <- test_matrix[shap_sample_idx, , drop = FALSE]
 
-shap_data <- SHAPforxgboost::shap.values(
-  xgb_model = xgb_model,
-  X_train   = test_matrix[shap_sample_idx, ]
-)
+shap_contrib <- predict(xgb_model, X_shap, predcontrib = TRUE)
+baseline_col <- intersect(c("(Intercept)", "BIAS"), colnames(shap_contrib))[1]  # name differs by xgboost version
+baseline_val <- shap_contrib[1, baseline_col]                      # baseline, log-odds
+shap_matrix  <- shap_contrib[, colnames(shap_contrib) != baseline_col, drop = FALSE]
 
+# SANITY CHECK of additivity: baseline + sum of a patient's SHAP values should
+# equal the model's raw (log-odds) output, and plogis() of that should equal the
+# predicted probability. If this prints a tiny number, the explanation is exact.
+raw_margin  <- predict(xgb_model, X_shap, outputmargin = TRUE)
+shap_total  <- baseline_val + rowSums(shap_matrix)
 cat("SHAP values computed for", length(shap_sample_idx), "patients\n")
+cat("Baseline (log-odds):", round(baseline_val, 3),
+    "= baseline probability", round(plogis(baseline_val) * 100, 1), "%\n")
+cat("Max |baseline + sum(SHAP) - model log-odds| =",
+    signif(max(abs(shap_total - raw_margin)), 3), "(should be ~0)\n")
+
+# shapviz bundles SHAP values + the feature values so its plot functions can
+# colour dots by feature value. (S = SHAP matrix, X = features, baseline.)
+sv <- shapviz::shapviz(shap_matrix, X = as.data.frame(X_shap), baseline = baseline_val)
 
 
 # ---- 4b: SHAP Summary Plot (Beeswarm) ----
-# Each dot = one patient × one feature.
-# X-axis = SHAP value (how much it pushed the prediction).
+# Each dot = one patient x one feature.
+# X-axis = SHAP value in LOG-ODDS (how much it pushed the prediction).
 # Color = feature value (red = high, blue = low).
 # Features sorted by total importance (top = most important).
-shap_long <- SHAPforxgboost::shap.prep(
-  shap_contrib = shap_data$shap_score,
-  X_train      = as.data.frame(test_matrix[shap_sample_idx, ])
-)
-
-p_shap_summary <- SHAPforxgboost::shap.plot.summary(shap_long) +
+p_shap_summary <- shapviz::sv_importance(sv, kind = "beeswarm", max_display = 15) +
   labs(
     title    = "SHAP Summary Plot — How Each Feature Affects Predictions",
-    subtitle = "Each dot = one patient. X-axis = SHAP value (positive = increases risk).\nColor = feature value (red = high, blue = low).\nExample: high age (red dots) pushes predictions RIGHT (increases risk)."
+    subtitle = "Each dot = one patient. X-axis = SHAP value in LOG-ODDS (positive = raises predicted risk).\nColor = feature value (high = yellow/red, low = blue/purple, per the legend).\nRead the colours: do high values of a feature push dots right or left?",
+    x = "SHAP value (log-odds)"
   ) +
   theme_ml +
   theme(plot.title = element_text(face = "bold", size = 14))
@@ -294,13 +382,13 @@ ggsave(file.path(out_dir, "02_shap_summary.png"), p_shap_summary,
 # Shows nonlinear effects and interactions.
 
 # Age dependence
-p_shap_age <- SHAPforxgboost::shap.plot.dependence(
-  shap_long, x = "age", color_feature = "age",
-  smooth = TRUE, size0 = 1, alpha = 0.3
-) +
+p_shap_age <- shapviz::sv_dependence(sv, v = "age", color_var = NULL,
+                                     alpha = 0.3, size = 1) +
+  geom_smooth(method = "loess", formula = y ~ x, se = FALSE, color = "#E53935") +
   labs(
     title    = "SHAP Dependence — Age",
-    subtitle = "Each dot = one patient. Y-axis = how much age pushed their prediction.\nUpward curve = risk accelerates with age (nonlinear effect)."
+    subtitle = "Each dot = one patient. Y-axis = how much age pushed their log-odds.\nA curve that bends upward means risk accelerates with age (nonlinear effect).",
+    y = "SHAP value for age (log-odds)"
   ) +
   theme_ml
 
@@ -311,13 +399,15 @@ ggsave(file.path(out_dir, "03_shap_dependence_age.png"), p_shap_age,
 # Using a continuous feature avoids the dummy-coding name issue that
 # occurs with ordered factors (model.matrix creates .L, .Q, .C columns
 # instead of intuitive names like "smoking_statusCurrent").
-p_shap_chol <- SHAPforxgboost::shap.plot.dependence(
-  shap_long, x = "cholesterol", color_feature = "age",
-  smooth = TRUE, size0 = 1, alpha = 0.3
-) +
+p_shap_chol <- shapviz::sv_dependence(sv, v = "cholesterol", color_var = "age",
+                                      alpha = 0.3, size = 1) +
+  geom_smooth(aes(x = .data[["cholesterol"]], y = .data[["shap"]]),
+              inherit.aes = FALSE, method = "loess", formula = y ~ x,
+              se = FALSE, color = "#E53935") +
   labs(
     title    = "SHAP Dependence — Cholesterol (Colored by Age)",
-    subtitle = "Each dot = one patient. Y-axis = how much cholesterol pushed their prediction.\nColor = age (yellow = young, purple = old). If old patients with high cholesterol\nhave larger SHAP values, there's an age × cholesterol interaction."
+    subtitle = "Each dot = one patient. Y-axis = how much cholesterol pushed their log-odds.\nColor = age. If, at the same cholesterol, older patients sit higher or lower than\nyounger ones, there may be an age x cholesterol interaction.",
+    y = "SHAP value for cholesterol (log-odds)"
   ) +
   theme_ml
 
@@ -343,13 +433,14 @@ build_waterfall <- function(shap_values, feature_names, patient_idx, baseline) {
   return(df)
 }
 
-shap_matrix <- as.matrix(shap_data$shap_score)
-baseline_val <- shap_data$BIAS0[1]
 feat_names <- colnames(shap_matrix)
 
 wf_high <- build_waterfall(shap_matrix, feat_names, high_risk_idx, baseline_val)
 wf_low  <- build_waterfall(shap_matrix, feat_names, low_risk_idx, baseline_val)
 
+# NOTE on the bars: each bar is a SHAP value in LOG-ODDS. The bars (all
+# features, not just the top 10 shown) plus the baseline add up to the patient's
+# log-odds; plogis() of that total is the predicted probability in the title.
 p_wf_high <- ggplot(wf_high, aes(x = shap, y = forcats::fct_rev(feature), fill = direction)) +
   geom_col(width = 0.7) +
   geom_vline(xintercept = 0, color = "grey40") +
@@ -357,8 +448,8 @@ p_wf_high <- ggplot(wf_high, aes(x = shap, y = forcats::fct_rev(feature), fill =
   labs(
     title    = paste0("SHAP Waterfall — High-Risk Patient (Predicted: ",
                       round(sample_probs[high_risk_idx] * 100, 1), "%)"),
-    subtitle = "Each bar = how much one feature pushed this patient's prediction.\nRed = increased risk. Blue = decreased risk.",
-    x = "SHAP Value", y = NULL, fill = NULL
+    subtitle = "Each bar = how much one feature pushed this patient's LOG-ODDS (not percentage points).\nRed = increased risk. Blue = decreased risk.",
+    x = "SHAP Value (log-odds)", y = NULL, fill = NULL
   ) +
   theme_ml
 
@@ -369,8 +460,8 @@ p_wf_low <- ggplot(wf_low, aes(x = shap, y = forcats::fct_rev(feature), fill = d
   labs(
     title    = paste0("SHAP Waterfall — Low-Risk Patient (Predicted: ",
                       round(sample_probs[low_risk_idx] * 100, 1), "%)"),
-    subtitle = "Same visualization for a low-risk patient. Blue bars dominate —\nprotective features pushed the prediction down.",
-    x = "SHAP Value", y = NULL, fill = NULL
+    subtitle = "Same visualization for a low-risk patient, again in log-odds.\nBlue bars push the prediction below the baseline.",
+    x = "SHAP Value (log-odds)", y = NULL, fill = NULL
   ) +
   theme_ml
 
@@ -386,7 +477,7 @@ ggsave(file.path(out_dir, "05_shap_waterfall.png"), p_waterfall,
 
 
 # ============================================================ #
-# SECTION 5: PARTIAL DEPENDENCE PLOTS (PDP)
+# SECTION 5: PARTIAL DEPENDENCE PLOTS (PDP) AND ICE CURVES
 # ============================================================ #
 #
 # WHAT IS A PDP?
@@ -407,79 +498,67 @@ ggsave(file.path(out_dir, "05_shap_waterfall.png"), p_waterfall,
 # LIMITATION: PDPs can be misleading if features are correlated.
 # Example: setting age=25 AND cholesterol=280 might never happen
 # in real data, but PDP considers it anyway.
+#
+# A FLAT PDP DOES NOT MEAN "THIS FEATURE IS IRRELEVANT". The PDP is an
+# AVERAGE over patients. If the feature raises risk for half the patients and
+# lowers it for the other half (because it interacts with another feature), the
+# two effects cancel in the average and the line looks flat even though the
+# model uses the feature heavily. The cure is ICE curves (Individual
+# Conditional Expectation): one thin line PER PATIENT, drawn with the same
+# set-the-feature-and-predict recipe. The PDP is simply the average of the ICE
+# lines. If the thin lines fan out or cross, the average is hiding something.
 
-# ---- 5a: PDP for Top Features ----
-# Use the pdp package which works directly with xgboost models
-# pdp::partial() needs a prediction wrapper
+# ---- 5a: ICE curves + PDP for Top Features ----
+# SPEED: a PDP needs (grid points) x (patients) predictions per feature. We use
+# a random subsample of 1,000 training patients instead of all ~19,000; the
+# averages are almost identical and it runs many times faster.
+# The prediction wrapper must return ONE predicted probability PER PATIENT.
 predict_xgb_prob <- function(object, newdata) {
-  dmat <- xgboost::xgb.DMatrix(data = as.matrix(newdata))
-  predict(object, newdata = dmat)
+  predict(object, as.matrix(newdata))
 }
 
-# Age PDP
-pdp_age <- pdp::partial(
-  xgb_model,
-  pred.var  = "age",
-  train     = as.data.frame(train_matrix),
-  pred.fun  = predict_xgb_prob,
-  grid.resolution = 30
-)
+set.seed(42)
+pdp_train <- as.data.frame(train_matrix[sample(nrow(train_matrix), 1000), ])
+ice_ids   <- sample(nrow(pdp_train), 150)        # draw only 150 thin ICE lines
 
-p_pdp_age <- ggplot(pdp_age, aes(x = age, y = yhat)) +
-  geom_line(color = "#1565C0", linewidth = 1.2) +
-  geom_rug(data = tibble(age = train_matrix[, "age"]),
-           aes(x = age), inherit.aes = FALSE, alpha = 0.05, sides = "b") +
-  labs(
-    title    = "Partial Dependence — Age",
-    subtitle = "Average predicted probability as age varies, all else equal.\nSteeper slope = feature has more effect in that range.\nRug plot shows where training data actually exists.",
-    x = "Age", y = "Average Predicted P(Heart Disease)"
-  ) +
-  theme_ml
+# Helper (defined here so the script stays self-contained): compute ICE curves
+# for one feature with pdp::partial(ice = TRUE), then plot thin grey patient
+# lines plus a thick coloured line = the PDP (their average).
+make_ice_plot <- function(feature, label, color) {
+  ice <- pdp::partial(
+    xgb_model, pred.var = feature, train = pdp_train,
+    pred.fun = predict_xgb_prob, ice = TRUE, grid.resolution = 25,
+    progress = "none"
+  )
+  ice <- as.data.frame(ice)
+  pd  <- ice %>%
+    dplyr::group_by(.data[[feature]]) %>%
+    dplyr::summarise(yhat = mean(yhat), .groups = "drop")   # the PDP = average of ICE
+  ice_thin <- ice %>% dplyr::filter(yhat.id %in% ice_ids)
 
-# BMI PDP
-pdp_bmi <- pdp::partial(
-  xgb_model,
-  pred.var  = "bmi",
-  train     = as.data.frame(train_matrix),
-  pred.fun  = predict_xgb_prob,
-  grid.resolution = 30
-)
+  ggplot() +
+    geom_line(data = ice_thin, aes(x = .data[[feature]], y = yhat, group = yhat.id),
+              color = "grey70", alpha = 0.4, linewidth = 0.3) +
+    geom_line(data = pd, aes(x = .data[[feature]], y = yhat),
+              color = color, linewidth = 1.5) +
+    geom_rug(data = tibble(v = train_matrix[, feature]),
+             aes(x = v), inherit.aes = FALSE, alpha = 0.05, sides = "b") +
+    labs(
+      title    = paste("ICE + Partial Dependence —", label),
+      subtitle = "Thin grey = individual patients (ICE). Thick line = their average (PDP).\nParallel thin lines = a uniform effect. Fanning or crossing lines = the\neffect differs by patient (interaction) and the average alone would hide it.",
+      x = label, y = "Predicted P(Heart Disease)"
+    ) +
+    theme_ml
+}
 
-p_pdp_bmi <- ggplot(pdp_bmi, aes(x = bmi, y = yhat)) +
-  geom_line(color = "#E53935", linewidth = 1.2) +
-  geom_rug(data = tibble(bmi = train_matrix[, "bmi"]),
-           aes(x = bmi), inherit.aes = FALSE, alpha = 0.05, sides = "b") +
-  labs(
-    title    = "Partial Dependence — BMI",
-    subtitle = "Average predicted probability as BMI varies.\nFlat regions = BMI doesn't matter in that range.\nSteep regions = strong effect.",
-    x = "BMI", y = "Average Predicted P(Heart Disease)"
-  ) +
-  theme_ml
-
-# SBP PDP
-pdp_sbp <- pdp::partial(
-  xgb_model,
-  pred.var  = "sbp",
-  train     = as.data.frame(train_matrix),
-  pred.fun  = predict_xgb_prob,
-  grid.resolution = 30
-)
-
-p_pdp_sbp <- ggplot(pdp_sbp, aes(x = sbp, y = yhat)) +
-  geom_line(color = "#43A047", linewidth = 1.2) +
-  geom_rug(data = tibble(sbp = train_matrix[, "sbp"]),
-           aes(x = sbp), inherit.aes = FALSE, alpha = 0.05, sides = "b") +
-  labs(
-    title    = "Partial Dependence — SBP",
-    subtitle = "Average predicted probability as systolic blood pressure varies.",
-    x = "Systolic Blood Pressure", y = "Average Predicted P(Heart Disease)"
-  ) +
-  theme_ml
+p_pdp_age <- make_ice_plot("age", "Age", "#1565C0")
+p_pdp_bmi <- make_ice_plot("bmi", "BMI", "#E53935")
+p_pdp_sbp <- make_ice_plot("sbp", "Systolic BP", "#43A047")
 
 p_pdp_grid <- p_pdp_age | p_pdp_bmi | p_pdp_sbp
 p_pdp_grid <- p_pdp_grid + patchwork::plot_annotation(
-  title = "Partial Dependence Plots — Top Features",
-  subtitle = "How does the average prediction change as one feature varies, all else equal?",
+  title = "Partial Dependence + ICE — Top Features",
+  subtitle = "A flat thick line does NOT prove a feature is irrelevant: opposite individual effects can cancel in the average.",
   theme = theme_annotation
 )
 
@@ -489,12 +568,16 @@ ggsave(file.path(out_dir, "06_partial_dependence.png"), p_pdp_grid,
 
 
 # ---- 5b: 2D PDP — Age × SBP Interaction ----
+# Without ice = TRUE, pdp wants the prediction function to return ONE number
+# (the average over all patients for that grid cell), so we wrap ours in mean().
+predict_xgb_mean <- function(object, newdata) mean(predict_xgb_prob(object, newdata))
 pdp_2d <- pdp::partial(
   xgb_model,
   pred.var  = c("age", "sbp"),
-  train     = as.data.frame(train_matrix),
-  pred.fun  = predict_xgb_prob,
-  grid.resolution = 25
+  train     = pdp_train,          # the 1,000-patient subsample keeps this fast
+  pred.fun  = predict_xgb_mean,
+  grid.resolution = 25,
+  progress  = "none"
 )
 
 p_pdp_2d <- ggplot(pdp_2d, aes(x = age, y = sbp, fill = yhat)) +
@@ -530,27 +613,38 @@ ggsave(file.path(out_dir, "07_pdp_2d_age_sbp.png"), p_pdp_2d,
 #   5. The simple model's coefficients explain the prediction
 #
 # LIME vs SHAP:
-#   - LIME: fast, approximate, explains one patient at a time
+#   - LIME: approximate, explains one patient at a time, and its random
+#     perturbations mean the explanation can change a little between runs
+#     (we fix the seed so ours is reproducible)
 #   - SHAP: exact (for tree models), can explain all patients at once
-#   - LIME is useful when SHAP is too slow (very large models)
+#   - LIME works with ANY model that outputs predictions, which matters when no
+#     fast exact SHAP method exists for that model type
 #   - In practice, SHAP has largely replaced LIME for tree models
 #
 # We include LIME because it's conceptually important and widely cited.
 
 # ---- 6a: Set Up LIME Explainer ----
-# LIME needs a prediction function that returns probabilities
-# and the training data as a regular data frame
-train_df_for_lime <- as.data.frame(train_matrix)
+# LIME needs to know (1) what KIND of model it is explaining, and (2) how to ask
+# the model for predictions. We tell it with two small functions attached to a
+# thin "wrapper" around our XGBoost model. The prediction function returns one
+# column of probabilities per class (No / Yes), which is what lime expects for a
+# classification model.
+xgb_lime_model <- structure(list(booster = xgb_model), class = "xgb_prob_wrapper")
 
-lime_predict <- function(model, newdata) {
-  dmat <- xgboost::xgb.DMatrix(data = as.matrix(newdata))
-  probs <- predict(model, newdata = dmat)
-  data.frame(No = 1 - probs, Yes = probs)
+model_type.xgb_prob_wrapper <- function(x, ...) "classification"
+
+predict_model.xgb_prob_wrapper <- function(x, newdata, type, ...) {
+  probs <- predict(x$booster, as.matrix(newdata))
+  data.frame(No = 1 - probs, Yes = probs, check.names = FALSE)
 }
+
+# LIME also needs the training data as a regular data frame, to learn what
+# typical values (and bins) of each feature look like.
+train_df_for_lime <- as.data.frame(train_matrix)
 
 lime_explainer <- lime::lime(
   x     = train_df_for_lime,
-  model = xgb_model,
+  model = xgb_lime_model,
   bin_continuous = TRUE,
   n_bins = 5
 )
@@ -563,6 +657,7 @@ test_probs_all   <- predict(xgb_model, newdata = dtest)
 high_risk_test <- which.max(test_probs_all)
 low_risk_test  <- which.min(test_probs_all)
 
+set.seed(42)   # LIME perturbs patients at random; fix the seed for repeatable output
 lime_explanations <- lime::explain(
   x         = test_df_for_lime[c(high_risk_test, low_risk_test), ],
   explainer = lime_explainer,
@@ -729,6 +824,7 @@ results_interp <- list(
   auc            = auc_val,
   feature_imp    = parent_imp,
   calibration    = cal_summary,
+  permutation_imp = perm_imp,
   best_iter      = best_iter
 )
 
@@ -748,20 +844,25 @@ cat("\nWHAT WE LEARNED:\n")
 cat("1.  FEATURE IMPORTANCE gives a quick global ranking of which\n")
 cat("    features the model uses most. But it doesn't explain HOW\n")
 cat("    or tell you about individual patients.\n")
-cat("2.  SHAP VALUES are the gold standard for interpretation.\n")
+cat("2.  SHAP VALUES are the most widely used interpretation method.\n")
 cat("    They explain EACH prediction by showing how much EACH feature\n")
-cat("    pushed it up or down. They're additive: all SHAP values + baseline = prediction.\n")
+cat("    pushed it up or down. They're additive: baseline + all SHAP values =\n")
+cat("    the model's LOG-ODDS (not probability!). TreeSHAP is fast for trees.\n")
+cat("    SHAP is NOT causal, and correlated features share credit.\n")
 cat("3.  The SHAP SUMMARY PLOT shows global patterns: which features matter\n")
-cat("    and in what direction. High age (red) pushes predictions right (higher risk).\n")
-cat("4.  SHAP DEPENDENCE PLOTS reveal nonlinear effects (e.g., age effect\n")
-cat("    accelerates after 60) and interactions (e.g., smoking × age).\n")
-cat("5.  SHAP WATERFALLS explain individual patients: 'this 78-year-old\n")
-cat("    smoker has a 73% predicted risk because age added +15%, smoking\n")
-cat("    added +8%, and high income only subtracted -2%.'\n")
-cat("6.  PARTIAL DEPENDENCE shows the average effect of changing one feature.\n")
-cat("    Flat regions = feature doesn't matter there. Steep = strong effect.\n")
+cat("    and in what direction (read the colours: do high values push right?).\n")
+cat("4.  SHAP DEPENDENCE PLOTS reveal nonlinear effects and possible\n")
+cat("    interactions — look at the curve shape and the colour pattern.\n")
+cat("5.  SHAP WATERFALLS explain individual patients: bars are log-odds\n")
+cat("    contributions that, with the baseline, sum to the log-odds; then\n")
+cat("    plogis() converts the total to the predicted probability.\n")
+cat("6.  PARTIAL DEPENDENCE shows the AVERAGE effect of changing one feature.\n")
+cat("    A flat line does NOT prove irrelevance: ICE curves (one line per\n")
+cat("    patient) show effects that cancel out in the average.\n")
+cat("    PERMUTATION IMPORTANCE (Section 3b) checks which features the model\n")
+cat("    really needs on held-out data.\n")
 cat("7.  LIME fits a simple model around one patient for a local explanation.\n")
-cat("    Faster than SHAP for very large models, but approximate.\n")
+cat("    Model-agnostic, but approximate and a little random.\n")
 cat("8.  CALIBRATION checks if predicted probabilities are trustworthy.\n")
 cat("    High AUC ≠ good calibration. A model can rank well but give\n")
 cat("    wrong absolute probabilities.\n")
@@ -769,14 +870,16 @@ cat("9.  DECISION CURVE ANALYSIS asks: 'Is using this model better than\n")
 cat("    treating everyone or nobody?' It measures clinical utility, not\n")
 cat("    just statistical performance.\n")
 cat("10. No single interpretation tool is enough. Use them together:\n")
-cat("    Feature importance → SHAP → PDP → Calibration → DCA.\n")
+cat("    Feature importance → Permutation → SHAP → PDP/ICE → Calibration → DCA.\n")
+cat("    And remember: all of them explain the MODEL, not cause and effect.\n")
 
 cat("\nWHEN TO USE EACH TOOL:\n")
 cat("  Feature importance: Quick first look, presentations\n")
 cat("  SHAP summary:       Detailed global patterns, publications\n")
 cat("  SHAP waterfall:     Explaining specific patients to clinicians\n")
-cat("  PDP:                'What if?' scenario analysis\n")
-cat("  LIME:               When SHAP is too slow (huge models)\n")
+cat("  PDP + ICE:          'What if?' averages, plus per-patient variation\n")
+cat("  Permutation imp.:   Honest held-out check of what the model needs\n")
+cat("  LIME:               Model-agnostic local explanation when no fast SHAP exists\n")
 cat("  Calibration:        Before deploying any model in practice\n")
 cat("  DCA:                Justifying clinical use of the model\n")
 cat("===================================\n")

@@ -49,3 +49,8 @@ __pycache__/
 .DS_Store
 Thumbs.db
 desktop.ini
+# ---------- LLM track (21-26) ----------
+# Model weights and LoRA adapters are rebuilt by running the notebooks; keep them out of git.
+Outputs/LLM_*/**/*.safetensors
+Outputs/LLM_*/**/*.pt
+Outputs/LLM_*/**/*.bin

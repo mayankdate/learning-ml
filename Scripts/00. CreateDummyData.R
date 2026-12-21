@@ -14,14 +14,19 @@
 # ---- Packages ----
 pacman::p_load(
   dplyr, tidyr, stringr, forcats, readr, writexl,
-  purrr, data.table, lubridate
+  purrr, data.table, lubridate, here
 )
 
 rm(list = ls()) #Clear environment
 if (!is.null(dev.list())) dev.off() #Clear plot/graphics
 gc() #Garbage Collection - Free memory
 
-setwd(dirname(dirname(rstudioapi::getActiveDocumentContext()$path)))
+# ---- Working directory ----
+# All paths below are relative to the project root (the folder that holds the
+# .Rproj file). here::here() finds that folder from wherever you run the script
+# (RStudio, VS Code, or the command line), unlike rstudioapi, which only works
+# inside RStudio.
+setwd(here::here())
 dir.create("Data", showWarnings = FALSE, recursive = TRUE)
 
 set.seed(42)  # Reproducibility
@@ -46,11 +51,14 @@ demographics <- tibble(
     prob = c(0.58, 0.13, 0.19, 0.06, 0.04)
   ),
   
-  # Education: ordered factor, distribution shifts with age
-  # Younger cohorts have more college education
+  # Education: ordered factor. NOTE: despite the idea that "younger cohorts have
+  # more college education", education here is drawn INDEPENDENTLY of age, with
+  # fixed probabilities. The `age_vec` line below is dead code: it is never used
+  # to shape education. We deliberately leave it in place because it consumes
+  # random numbers, and removing it would change every number in the dataset
+  # (and every saved output built on it). Treat it as a harmless relic.
   education = {
-    age_vec <- pmin(95, pmax(18, round(rnorm(n, mean = 52, sd = 18))))
-    # We'll overwrite with the actual age below; placeholder logic here
+    age_vec <- pmin(95, pmax(18, round(rnorm(n, mean = 52, sd = 18))))  # unused (see note above)
     sample(
       c("Less than HS", "High School", "Some College", "Bachelor's", "Graduate"),
       n, replace = TRUE,
@@ -206,6 +214,18 @@ cat("SBP range:", min(clinical$sbp), "-", max(clinical$sbp), "\n")
 
 
 # ---- Medical History / Disease Outcomes ----
+# *** LEAKAGE TRAP (read this before modelling!) ***
+# Some columns are partly CAUSED BY disease status rather than causing it:
+#   - fasting_glucose enters the diabetes formula below (diabetes is generated from it)
+#   - medication_count / on_medication are generated FROM diabetes, heart disease
+#     and cancer (people with disease take more drugs)
+#   - healthcare_cost and hospitalizations are generated FROM the diseases
+# If you try to predict a disease using these columns you are "cheating": the model
+# just reads the consequences of the answer. This is called target (or label) leakage
+# and gives wonderful-looking but useless scores, because in real life you would not
+# have these values BEFORE the diagnosis. The modelling scripts exclude them for
+# exactly this reason. Always ask: "would I know this at prediction time?"
+#
 # These are the KEY teaching targets. Each disease has known risk factors
 # built into its probability via logistic regression structure.
 
@@ -350,6 +370,13 @@ ml_data <- demographics %>%
   dplyr::left_join(outcomes, by = "id")
 
 # Convert character columns to factors with meaningful ordering
+# NOTE on ordered factors: education, smoking_status and alcohol_use are ORDERED
+# factors. Base-R modelling functions such as glm()/lm() encode ordered factors with
+# "polynomial contrasts", so coefficients are named .L (linear trend), .Q (quadratic),
+# .C (cubic), ^4 ... instead of "Former" or "Current". That is correct but can be
+# confusing: .L is the overall upward trend across levels, not a comparison with a
+# reference level. Convert with factor(x, ordered = FALSE) if you want the usual
+# "level vs reference" coefficients.
 ml_data <- ml_data %>%
   dplyr::mutate(
     sex       = factor(sex),
