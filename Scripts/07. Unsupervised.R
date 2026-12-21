@@ -15,7 +15,8 @@
 #   DIMENSIONALITY REDUCTION (compressing features):
 #     4. PCA — linear projection, preserves variance
 #     5. t-SNE — nonlinear, preserves local neighborhoods
-#     6. UMAP — nonlinear, preserves both local and global structure
+#     6. UMAP — nonlinear, fast; keeps local neighbourhoods and often some
+#        of the big-picture layout (not a guarantee)
 #
 # Target: NONE. This is unsupervised — no outcome variable.
 # ============================================================ #
@@ -34,10 +35,16 @@ pacman::p_load(
   dbscan,       # DBSCAN density-based clustering
   dendextend,   # Enhanced dendrograms for hierarchical clustering
   Rtsne,        # t-SNE dimensionality reduction
-  uwot          # UMAP dimensionality reduction (fast C++ implementation)
+  uwot,         # UMAP dimensionality reduction (fast C++ implementation)
+  here          # here::here() finds the project root (see setwd below)
 )
 
-setwd(dirname(dirname(rstudioapi::getActiveDocumentContext()$path)))
+# ---- Working directory ----
+# All paths below are relative to the project root (the folder that holds the
+# .Rproj file). here::here() finds that folder from wherever you run the script
+# (RStudio, VS Code, or the command line), unlike rstudioapi, which only works
+# inside RStudio.
+setwd(here::here())
 dir.create("Outputs/Unsupervised", showWarnings = FALSE, recursive = TRUE)
 out_dir <- "Outputs/Unsupervised"
 
@@ -54,11 +61,15 @@ theme_annotation <- theme(
   plot.subtitle = element_text(color = "grey40", size = 11)
 )
 
-# Cluster color palette — distinct colors for up to 8 clusters
+# Cluster color palette — distinct colors for up to 10 clusters.
+# We search K from 2 to 10 below, so the palette needs 10 entries; with only
+# 8 colours, a best K of 9 or 10 would make ggplot fail ("insufficient values
+# in manual scale"). Always size a palette to the LARGEST case you allow.
 cluster_colors <- c(
   "1" = "#E53935", "2" = "#1E88E5", "3" = "#43A047",
   "4" = "#FB8C00", "5" = "#8E24AA", "6" = "#00ACC1",
-  "7" = "#6D4C41", "8" = "#546E7A"
+  "7" = "#6D4C41", "8" = "#546E7A", "9" = "#D81B60",
+  "10" = "#C0CA33"
 )
 
 
@@ -147,6 +158,14 @@ ml_data <- ml_data %>%
 dummy_formula <- as.formula(paste("~", paste(features, collapse = " + ")))
 dummy_obj     <- caret::dummyVars(dummy_formula, data = ml_data)
 X_raw         <- predict(dummy_obj, newdata = ml_data)
+
+# CAVEAT — one-hot dummies carry extra weight: a factor with 4 levels becomes
+# 4 columns, so after scaling, that single variable contributes 4 columns to
+# every distance while age contributes 1. Categorical variables therefore
+# count for MORE than continuous ones. For genuinely mixed data, consider
+# Gower distance (cluster::daisy + pam) or k-prototypes (clustMixType package),
+# which are designed for mixed numeric + categorical features. We keep the
+# simple one-hot approach here because it is easy to follow.
 
 # Scale: center (subtract mean) and divide by SD
 X_scaled <- scale(X_raw)
@@ -281,7 +300,18 @@ ggsave(file.path(out_dir, "02_silhouette_method.png"), p_sil,
 cat("Elbow plot saved. Silhouette optimal K:", best_k, "\n")
 
 
+# IMPORTANT — do not over-read clusters. This dataset is SYNTHETIC: the
+# features were generated mostly independently, so there may be NO real
+# clusters at all. Check the silhouette values: scores below ~0.25 mean the
+# structure is weak (0.5+ is clearly structured). K-means will ALWAYS return K
+# groups, even in a featureless blob, so "found K clusters" is not evidence
+# that K natural groups exist.
+cat("Best average silhouette:", round(max(sil_values), 3),
+    "(below ~0.25 = weak structure; K-means will still return groups)\n")
+
 # ---- 3c: Fit K-Means with Chosen K ----
+# (kmeans() comes from base R's built-in stats package — the `cluster`
+# package we loaded is used for silhouette(), not for kmeans.)
 # nstart = 25: run K-means 25 times with different random starts
 # and keep the best result. K-means can converge to different
 # solutions depending on initial centers — multiple starts help.
@@ -410,7 +440,14 @@ plot(dend,
                    " clusters. Height = dissimilarity at merge."),
      ylab = "Height (dissimilarity)",
      leaflab = "none")  # Don't print 5000 leaf labels
-abline(h = max(hc_fit$height) * 0.5, lty = 2, col = "grey40")
+# Draw the cut line at the height that yields exactly best_k clusters:
+# the tree has n-1 merges; undoing the top (best_k - 1) of them leaves best_k
+# groups, so we cut midway between the last kept and first undone merge.
+# (Earlier this line sat at an arbitrary 50% of the max height, which did not
+# match the coloured clusters.)
+n_obs   <- length(hc_fit$height) + 1
+cut_h   <- mean(hc_fit$height[(n_obs - best_k):(n_obs - best_k + 1)])
+abline(h = cut_h, lty = 2, col = "grey40")
 dev.off()
 
 cat("Dendrogram saved\n")
@@ -449,7 +486,9 @@ cat("Hierarchical cluster sizes (subsample):",
 #   - K-Means: you specify K clusters. Every point gets assigned.
 #   - DBSCAN: you don't specify K. It DISCOVERS how many clusters
 #     exist and labels outliers as noise. It can find non-spherical
-#     shapes (crescents, rings) that K-Means can't.
+#     shapes (crescents, rings) that K-Means can't. BUT it is not
+#     parameter-free: you still must choose eps and minPts, and the
+#     result can change a lot with them.
 #
 # WHEN DBSCAN WORKS WELL:
 #   - Clusters of different shapes and sizes
@@ -651,6 +690,9 @@ ggsave(file.path(out_dir, "08_pca_loadings.png"), p_loadings,
 # Even though this is unsupervised (we didn't tell the algorithm about
 # heart disease), we can check: do patients with heart disease cluster
 # together in PCA space? If yes, the features carry signal about disease.
+# NOTE: PCA never "found" heart disease — we only painted its colour on
+# afterwards. Do not expect clean separation: disease risk is spread over many
+# features, and the first two PCs capture only part of the variation.
 pca_disease <- tibble(
   pc1            = pca_fit$x[, 1],
   pc2            = pca_fit$x[, 2],
@@ -662,7 +704,7 @@ p_pca_disease <- ggplot(pca_disease, aes(x = pc1, y = pc2, color = heart_disease
   geom_point(alpha = 0.3, size = 0.8) +
   scale_color_manual(values = c("No" = "#2196F3", "Yes" = "#F44336")) +
   labs(
-    title    = "PCA — Colored by Heart Disease (Unsupervised Found This)",
+    title    = "PCA — Colored by Heart Disease (Coloured After the Fact)",
     subtitle = "We never told PCA about heart disease. If cases separate,\nthe features naturally carry signal about disease status.",
     x = paste0("PC1 (", round(var_explained$var_pct[1], 1), "% variance)"),
     y = paste0("PC2 (", round(var_explained$var_pct[2], 1), "% variance)"),
@@ -773,13 +815,14 @@ ggsave(file.path(out_dir, "11_tsne_heart_disease.png"), p_tsne_disease,
 # SECTION 8: UMAP — UNIFORM MANIFOLD APPROXIMATION AND PROJECTION
 # ============================================================ #
 #
-# UMAP is the modern alternative to t-SNE. Same goal (nonlinear
-# 2D embedding), but with important advantages:
+# UMAP is a popular alternative to t-SNE. Same goal (nonlinear
+# 2D embedding), but with some practical advantages:
 #
 # UMAP vs t-SNE:
 #   - MUCH faster (especially on large data)
-#   - Better preserves GLOBAL structure (cluster distances are
-#     more meaningful than in t-SNE)
+#   - Often keeps more GLOBAL layout than t-SNE, but this is overstated in
+#     folklore: the gaps between clusters and the cluster sizes in a UMAP are
+#     STILL not reliable measurements. Treat them as hints, not distances.
 #   - More stable across runs (less sensitive to random init)
 #   - Has a proper mathematical framework (based on topology)
 #   - Can handle the full 25k dataset, not just a subsample
@@ -795,7 +838,8 @@ ggsave(file.path(out_dir, "11_tsne_heart_disease.png"), p_tsne_disease,
 # WHEN TO USE WHICH:
 #   PCA: first look, linear patterns, fast, interpretable
 #   t-SNE: when you need to see local cluster structure
-#   UMAP: default choice for nonlinear visualization (best balance)
+#   UMAP: a common default for nonlinear visualization (fast, good balance) —
+#         but no method is 'best overall'; compare with PCA and t-SNE.
 # ============================================================ #
 
 # ---- 8a: Run UMAP (full dataset — UMAP is fast enough) ----
@@ -819,7 +863,7 @@ p_umap <- ggplot(umap_df, aes(x = umap1, y = umap2, color = cluster)) +
   scale_color_manual(values = cluster_colors) +
   labs(
     title    = "UMAP — 2D Projection (Full Dataset)",
-    subtitle = "Colors = K-Means clusters. UMAP preserves both local AND global structure.\nUnlike t-SNE, distances between clusters are more meaningful here.",
+    subtitle = "Colors = K-Means clusters. UMAP keeps local neighbourhoods well and often some\nglobal layout, but gaps between groups are still only hints, not true distances.",
     x = "UMAP 1", y = "UMAP 2", color = "Cluster"
   ) +
   theme_ml
@@ -897,7 +941,7 @@ p_compare <- ggplot(compare_df, aes(x = dim1, y = dim2, color = cluster)) +
   facet_wrap(~method, scales = "free") +
   labs(
     title    = "Three Projection Methods Compared",
-    subtitle = "Same patients, same K-Means clusters, different algorithms.\nPCA = linear. t-SNE = local nonlinear. UMAP = global + local nonlinear.",
+    subtitle = "Same patients, same K-Means clusters, different algorithms.\nPCA = linear. t-SNE = local nonlinear. UMAP = nonlinear, local + some global layout.",
     color = "Cluster"
   ) +
   theme_ml +
@@ -944,23 +988,25 @@ cat("2. K-Means partitions patients into K spherical groups by distance.\n")
 cat("   You choose K; the elbow and silhouette methods help decide.\n")
 cat("3. Hierarchical clustering builds a tree (dendrogram) showing\n")
 cat("   which patients merge first. You can cut at any level.\n")
-cat("4. DBSCAN discovers clusters by density — no need to choose K.\n")
-cat("   It also identifies outliers as noise. Great when clusters\n")
-cat("   have non-spherical shapes.\n")
+cat("4. DBSCAN discovers clusters by density — no need to choose K, but\n")
+cat("   you must still choose eps and minPts. It labels outliers as\n")
+cat("   noise and suits non-spherical shapes.\n")
 cat("5. PCA is a LINEAR dimensionality reduction — it finds the\n")
 cat("   best flat projection. Fast and interpretable (via loadings)\n")
 cat("   but misses curved structure.\n")
 cat("6. t-SNE is NONLINEAR — it preserves local neighborhoods.\n")
 cat("   Great for visualization but distances between clusters are\n")
 cat("   unreliable, and it's slow on large data.\n")
-cat("7. UMAP is the modern default — nonlinear, fast, preserves both\n")
-cat("   local and global structure. Best overall for visualization.\n")
+cat("7. UMAP is a popular default — nonlinear and fast, keeps local\n")
+cat("   neighbourhoods and often some global layout. It is not 'best\n")
+cat("   overall': gaps and cluster sizes in any 2D map can mislead.\n")
 cat("8. SCALING is critical for ALL these methods. Without it,\n")
 cat("   income (thousands) would dominate BMI (20-50) in distance\n")
 cat("   calculations, making clusters and projections meaningless.\n")
 cat("9. Coloring unsupervised projections by heart disease AFTER\n")
-cat("   the fact reveals whether features naturally carry signal\n")
-cat("   about disease — useful validation for supervised models.\n")
+cat("   the fact hints at whether features carry signal about disease.\n")
+cat("10. Synthetic data may have no true clusters (see the silhouette\n")
+cat("   score). K-means always returns K groups — don't over-read them.\n")
 
 cat("\nWHEN TO USE EACH METHOD:\n")
 cat("  K-Means:       Quick segmentation, when K is roughly known\n")
@@ -968,7 +1014,7 @@ cat("  Hierarchical:  When you want to see nesting structure (small data)\n")
 cat("  DBSCAN:        When clusters have odd shapes or you need outlier detection\n")
 cat("  PCA:           First-pass dimensionality reduction, feature engineering\n")
 cat("  t-SNE:         Detailed local structure visualization\n")
-cat("  UMAP:          Default nonlinear visualization (fast, reliable)\n")
+cat("  UMAP:          Common nonlinear visualization default (fast; verify with PCA)\n")
 
 cat("\nHOW THIS CONNECTS TO SUPERVISED LEARNING:\n")
 cat("  - Cluster labels can be FEATURES in supervised models\n")

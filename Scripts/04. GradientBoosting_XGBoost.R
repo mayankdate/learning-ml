@@ -25,66 +25,72 @@ pacman::p_load(
   pROC,        # ROC curves
   gbm,         # Gradient Boosting Machine (classic)
   xgboost,     # XGBoost (fast, powerful)
-  SHAPforxgboost  # SHAP values for XGBoost interpretation
+  here         # Finds the project root folder (see Working directory below)
 )
 
-setwd(dirname(dirname(rstudioapi::getActiveDocumentContext()$path)))
+# ---- Working directory ----
+# All paths below are relative to the project root (the folder that holds the
+# .Rproj file). here::here() finds that folder from wherever you run the script
+# (RStudio, VS Code, or the command line), unlike rstudioapi, which only works
+# inside RStudio.
+setwd(here::here())
 dir.create("Outputs/Boosting", showWarnings = FALSE, recursive = TRUE)
 out_dir <- "Outputs/Boosting"
 
 
 # ---- GPU Detection for XGBoost ----
-# XGBoost can use your NVIDIA GPU (e.g. RTX 4060) to build trees.
-# Instead of the CPU evaluating every possible split one-by-one,
-# the GPU evaluates thousands of candidate splits simultaneously
-# using its massive parallel cores. On large datasets this is
-# 5-10x faster. On our 25k-row data the speedup is modest but
-# it's good practice and the code is ready for bigger data.
+# XGBoost CAN use an NVIDIA GPU to build trees. Instead of the CPU evaluating every
+# possible split one-by-one, the GPU evaluates thousands of candidate splits
+# simultaneously. On large datasets this can be several times faster. On our 25k-row
+# data the speedup is small (the GPU may even be slower, because copying data to it
+# costs time), so treat this as good practice for bigger data, not a necessity.
 #
-# HOW IT WORKS:
-#   tree_method = "hist"      → CPU: builds a histogram of feature
-#                                values, then finds the best split
-#                                from the histogram bins. Fast and
-#                                memory-efficient.
-#   tree_method = "gpu_hist"  → GPU: same histogram algorithm but
-#                                the binning and split-finding run
-#                                on the GPU's thousands of cores.
+# HOW IT WORKS (XGBoost 2.0 and newer):
+#   tree_method = "hist"  is the one fast histogram algorithm (builds a histogram of
+#                         feature values, then finds the best split from the bins).
+#   device      = "cpu"   runs it on the processor (the default, works everywhere).
+#   device      = "cuda"  runs the SAME algorithm on an NVIDIA GPU.
+#   The old setting tree_method = "gpu_hist" was removed in XGBoost 2.0 — if you see
+#   it in older tutorials, replace it with device = "cuda" + tree_method = "hist".
 #
-# REQUIREMENTS:
-#   1. An NVIDIA GPU (you have an RTX 4060)
-#   2. CUDA drivers installed (comes with NVIDIA driver)
-#   3. XGBoost built with GPU support. Install via:
-#      install.packages("xgboost") — CRAN builds include GPU support
-#      on Windows if CUDA is detected. If not, you can install from
-#      source or use the pre-built GPU wheel.
+# REQUIREMENTS FOR device = "cuda":
+#   1. An NVIDIA GPU with CUDA drivers installed (AMD GPUs and Apple chips are not
+#      supported by XGBoost's GPU mode).
+#   2. A GPU-enabled build of the xgboost R package. IMPORTANT: the standard CRAN
+#      build of the R package is CPU-ONLY on every operating system. GPU builds must
+#      be compiled from source with CUDA, or installed from the XGBoost project's
+#      release binaries (see the "XGBoost R package" install page).
 #
-# The code below tries gpu_hist first. If it fails (no GPU, no CUDA,
-# or XGBoost wasn't built with GPU support), it falls back to the
-# CPU "hist" method silently. You lose nothing either way.
+# The probe below trains a tiny 1-round model with device = "cuda". If anything is
+# missing (no GPU, no CUDA, or a CPU-only build) it errors, and we silently fall back
+# to the CPU. You lose nothing either way: results are the same up to tiny
+# floating-point differences. (If you do have a supported NVIDIA card, e.g. a
+# GeForce RTX, and a GPU-enabled build, this switches on automatically.)
 
 use_gpu <- FALSE
 tryCatch({
-  # Try training a tiny 1-round model on GPU to see if it works
-  test_mat <- xgboost::xgb.DMatrix(
-    data  = matrix(rnorm(100), ncol = 5),
-    label = sample(0:1, 20, replace = TRUE)
+  # Try training a tiny 1-round model on the GPU to see if it works
+  probe_mat <- xgboost::xgb.DMatrix(
+    data  = matrix(rnorm(200), ncol = 5),
+    label = sample(0:1, 40, replace = TRUE)
   )
   xgboost::xgb.train(
-    params  = list(tree_method = "gpu_hist", objective = "binary:logistic"),
-    data    = test_mat,
+    params  = list(device = "cuda", tree_method = "hist", objective = "binary:logistic"),
+    data    = probe_mat,
     nrounds = 1,
     verbose = 0
   )
   use_gpu <- TRUE
-  rm(test_mat)
+  rm(probe_mat)
 }, error = function(e) {
-  # GPU not available — that's fine, CPU works identically
+  # GPU not available (or CPU-only build) — that's fine, the CPU works identically
 })
 
-xgb_tree_method <- if (use_gpu) "gpu_hist" else "hist"
-cat("XGBoost tree method:", xgb_tree_method,
-    if (use_gpu) "— GPU acceleration enabled (RTX 4060)\n"
-    else "— CPU mode (GPU not available, install CUDA + GPU-enabled xgboost for acceleration)\n")
+xgb_device      <- if (use_gpu) "cuda" else "cpu"
+xgb_tree_method <- "hist"   # the same algorithm for both devices
+cat("XGBoost device:", xgb_device, "| tree method:", xgb_tree_method,
+    if (use_gpu) "— GPU acceleration enabled\n"
+    else "— CPU mode (no usable GPU/CUDA or CPU-only xgboost build; that is fine here)\n")
 
 # ---- Global Plot Theme ----
 theme_ml <- theme_minimal(base_size = 13) +
@@ -453,7 +459,8 @@ cat("Gap (train - test):", round(gbm_train_auc - gbm_auc, 3),
 xgb_params <- list(
   objective        = "binary:logistic",  # Binary classification → output probabilities
   eval_metric      = "auc",              # Optimize for AUC
-  tree_method      = xgb_tree_method,    # "gpu_hist" if GPU available, "hist" otherwise
+  tree_method      = xgb_tree_method,    # "hist" = fast histogram algorithm
+  device           = xgb_device,         # "cuda" if a usable NVIDIA GPU was found, else "cpu"
   learning_rate    = 0.05,              # Learning rate — was 'eta' in older XGBoost versions
   max_depth        = 4,                  # Max tree depth (captures interactions)
   subsample        = 0.8,               # Use 80% of data per tree
@@ -548,6 +555,41 @@ xgb_model <- xgboost::xgb.train(
 cat("Final XGBoost model trained with", best_iter, "rounds\n")
 
 
+# ---- 4C-2: Out-of-Fold Predictions (used to choose the decision threshold) ----
+# We need a decision threshold in Section 6. If we chose it on the TEST set, the test
+# answers would leak into our decision and flatter precision/recall/F1. If we chose it
+# on the model's own TRAINING predictions, they would be over-optimistic (the model has
+# seen those patients). The honest middle path is OUT-OF-FOLD predictions: split the
+# training data into 5 folds; for each fold, train on the other 4 and predict the held-out
+# fold. Every training patient then gets a prediction from a model that never saw them.
+# (Note: xgb_cv above already tuned best_iter on these same training data, which is
+# fine here because we only use these predictions to pick a threshold, not to report
+# performance. Performance is still reported on the untouched test set.)
+#
+# CLASS IMBALANCE NOTE: only ~6% of patients have heart disease. XGBoost has a
+# parameter scale_pos_weight (roughly: number of negatives / number of positives, here
+# ~15) that makes each positive case count more during training. It tends to raise
+# recall and AUC-PR but distorts the probabilities (they are no longer calibrated
+# risks), so we leave it at 1 here to keep the probabilities interpretable. Try adding
+#   scale_pos_weight = sum(train_y == 0) / sum(train_y == 1)
+# to xgb_params and compare the confusion matrix to see the trade-off.
+
+set.seed(42)
+oof_folds <- caret::createFolds(train_y, k = 5, returnTrain = FALSE)  # each element = held-out rows
+xgb_oof_probs <- rep(NA_real_, length(train_y))
+for (held_out in oof_folds) {
+  fold_fit <- xgboost::xgb.train(
+    params  = xgb_params,
+    data    = xgboost::xgb.DMatrix(data = train_matrix[-held_out, ], label = train_y[-held_out]),
+    nrounds = best_iter,
+    verbose = 0
+  )
+  xgb_oof_probs[held_out] <- predict(fold_fit, newdata = xgboost::xgb.DMatrix(data = train_matrix[held_out, ]))
+}
+cat("Out-of-fold AUC on training data:",
+    round(as.numeric(pROC::auc(pROC::roc(train_y, xgb_oof_probs, quiet = TRUE))), 3), "\n")
+
+
 # ---- 4D: XGBoost Predictions ----
 # predict() on an XGBoost model automatically returns probabilities (0 to 1)
 # because we set objective = "binary:logistic" — no need to specify type.
@@ -596,7 +638,7 @@ lr_values <- c(0.3, 0.1, 0.05, 0.01)
 lr_results <- purrr::map_dfr(lr_values, function(lr) {
   params_lr <- list(
     objective = "binary:logistic", eval_metric = "auc",
-    tree_method = xgb_tree_method,
+    tree_method = xgb_tree_method, device = xgb_device,
     learning_rate = lr, max_depth = 4, subsample = 0.8,
     colsample_bytree = 0.8, min_child_weight = 10
   )
@@ -768,9 +810,13 @@ ggsave(file.path(out_dir, "04_roc_curve_comparison.png"), p_roc,
 #   Recall = of those who have HD, how many did we catch
 #   F1 = harmonic mean balancing both
 
-optimal_coords <- pROC::coords(xgb_roc, "best",
+# The threshold is chosen on the OUT-OF-FOLD training predictions (Section 4C-2), not on
+# the test ROC, and then applied unchanged to the test set. Choosing it on the test set
+# would let test answers leak into the decision and flatter these metrics.
+xgb_oof_roc <- pROC::roc(train_y, xgb_oof_probs, quiet = TRUE)
+optimal_coords <- pROC::coords(xgb_oof_roc, "best",
                                ret = c("threshold", "sensitivity", "specificity"))
-optimal_threshold <- optimal_coords$threshold
+optimal_threshold <- optimal_coords$threshold[1]   # [1] in case of ties
 
 xgb_pred_class <- ifelse(xgb_test_probs >= optimal_threshold, 1, 0)
 
@@ -918,28 +964,52 @@ ggsave(file.path(out_dir, "07_gbm_feature_importance.png"), p_gbm_imp,
 # (Full dataset is slow; 500 patients gives a good picture)
 set.seed(42)
 shap_sample_idx <- sample(1:nrow(test_matrix), min(500, nrow(test_matrix)))
-shap_data <- SHAPforxgboost::shap.values(
-  xgb_model  = xgb_model,
-  X_train    = test_matrix[shap_sample_idx, ]
-)
+# HOW WE COMPUTE SHAP HERE:
+#   xgboost can compute exact TreeSHAP values itself: predict(..., predcontrib = TRUE)
+#   returns one column per feature plus a baseline column (named "(Intercept)" in xgboost 3.x, "BIAS" in older versions).
+#   We used to call the SHAPforxgboost package for this, but its summary plot
+#   breaks with current xgboost/ggplot2 versions, so we draw the plot ourselves.
+#
+# UNITS: for a binary:logistic model, SHAP values are in LOG-ODDS, not
+#   probability. A SHAP value of +0.5 means "this feature raised this patient's
+#   log-odds by 0.5" (odds multiplied by about e^0.5 = 1.65), NOT "+50% risk".
+shap_X      <- test_matrix[shap_sample_idx, , drop = FALSE]
+shap_matrix <- predict(xgb_model, xgb.DMatrix(shap_X), predcontrib = TRUE)
+shap_matrix <- shap_matrix[, !colnames(shap_matrix) %in% c("BIAS", "(Intercept)"), drop = FALSE]
+
+# Rank features by mean |SHAP| (overall importance) and keep the top 15
+shap_rank <- sort(colMeans(abs(shap_matrix)), decreasing = TRUE)
+top_feats <- names(shap_rank)[seq_len(min(15, length(shap_rank)))]
+
+# Long format: one row per (patient, feature). Feature values are rescaled to
+# 0-1 within each feature only so they can share one colour scale.
+shap_long <- do.call(rbind, lapply(top_feats, function(f) {
+  v <- shap_X[, f]
+  data.frame(
+    feature    = f,
+    shap       = shap_matrix[, f],
+    value_0to1 = if (diff(range(v)) > 0) (v - min(v)) / diff(range(v)) else 0.5
+  )
+}))
+shap_long$feature <- factor(shap_long$feature, levels = rev(top_feats))
 
 # SHAP summary plot — shows distribution of SHAP values per feature
 # Each dot is one patient. Color = feature value (red = high, blue = low).
-# Position on x-axis = how much that feature pushed the prediction.
-shap_long <- SHAPforxgboost::shap.prep(
-  shap_contrib = shap_data$shap_score,
-  X_train      = as.data.frame(test_matrix[shap_sample_idx, ])
-)
-
-p_shap <- SHAPforxgboost::shap.plot.summary(shap_long) +
+# Position on x-axis = how much that feature pushed the prediction (log-odds).
+p_shap <- ggplot(shap_long, aes(x = shap, y = feature, color = value_0to1)) +
+  geom_vline(xintercept = 0, color = "grey60") +
+  geom_jitter(height = 0.2, width = 0, alpha = 0.6, size = 1.2) +
+  scale_color_gradient(low = "#2166AC", high = "#B2182B",
+                       breaks = c(0, 1), labels = c("low", "high"),
+                       name = "Feature value") +
   labs(
     title    = "SHAP Summary Plot — XGBoost",
     subtitle = paste(
-      "Each dot = one patient. Position = how much the feature pushed the prediction.\n",
+      "Each dot = one patient. Position = how much the feature pushed the prediction (log-odds).\n",
       "Right (positive SHAP) = increases heart disease risk. Left = decreases risk.\n",
-      "Color = feature value (red = high, blue = low).\n",
-      "Example: high age (red dots) pushes predictions RIGHT (increases risk)."
-    )
+      "Color = feature value (red = high, blue = low)."
+    ),
+    x = "SHAP value (impact on log-odds of heart disease)", y = NULL
   ) +
   theme_ml +
   theme(plot.title = element_text(face = "bold", size = 14))
@@ -1043,18 +1113,22 @@ ggsave(file.path(out_dir, "09_cross_validation.png"), p_cv,
 # SECTION 10: SAVE RESULTS
 # ============================================================ #
 
+# The threshold-based metrics (accuracy, precision, recall, F1) and the
+# cross-validation AUC were computed for XGBoost only, so GBM gets NA in those
+# columns. (Copying XGBoost's numbers into the GBM row would make Script 15
+# report them as if they were GBM's own.)
 results_boosting <- tibble(
   model          = c("GBM", "XGBoost"),
   target         = "heart_disease",
   auc            = c(gbm_auc, xgb_auc),
-  accuracy       = round(accuracy, 4),       # From XGBoost (best model)
-  precision      = round(precision, 4),
-  recall         = round(recall, 4),
-  f1             = round(f1, 4),
-  cv_auc_mean    = round(mean(cv_results$auc), 4),
-  cv_auc_sd      = round(sd(cv_results$auc), 4),
+  accuracy       = c(NA, round(accuracy, 4)),
+  precision      = c(NA, round(precision, 4)),
+  recall         = c(NA, round(recall, 4)),
+  f1             = c(NA, round(f1, 4)),
+  cv_auc_mean    = c(NA, round(mean(cv_results$auc), 4)),
+  cv_auc_sd      = c(NA, round(sd(cv_results$auc), 4)),
   train_auc      = c(gbm_train_auc, xgb_train_auc),
-  threshold_used = round(optimal_threshold, 4)
+  threshold_used = c(NA, round(optimal_threshold, 4))
 )
 
 saveRDS(results_boosting, file.path(out_dir, "results_boosting.rds"))

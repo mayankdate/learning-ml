@@ -29,11 +29,17 @@ pacman::p_load(
   survival,      # Core survival analysis (Surv, coxph, survfit)
   survminer,     # Beautiful survival plots (ggsurvplot)
   randomForestSRC, # Random Survival Forests
-  pROC,          # For time-dependent AUC
-  caret          # dummyVars
+  broom,         # tidy() turns the Cox model into a data frame of hazard ratios
+  caret,         # dummyVars
+  here           # here::here() finds the project root (see setwd below)
 )
 
-setwd(dirname(dirname(rstudioapi::getActiveDocumentContext()$path)))
+# ---- Working directory ----
+# All paths below are relative to the project root (the folder that holds the
+# .Rproj file). here::here() finds that folder from wherever you run the script
+# (RStudio, VS Code, or the command line), unlike rstudioapi, which only works
+# inside RStudio.
+setwd(here::here())
 dir.create("Outputs/Survival_ML", showWarnings = FALSE, recursive = TRUE)
 out_dir <- "Outputs/Survival_ML"
 
@@ -115,6 +121,13 @@ theme_annotation <- theme(
 # datasets work. We're creating a plausible time-to-event
 # structure that respects the clinical relationships already
 # in the data (age increases risk, smoking increases risk, etc.)
+#
+# IMPORTANT CONSEQUENCE: because WE generated the times from a Weibull model
+# with a multiplicative (proportional) risk score, the proportional hazards
+# assumption is TRUE BY CONSTRUCTION here. So this script cannot show what
+# happens "when PH fails" — in real data the assumption is often violated, and
+# that is exactly when Random Survival Forests can beat Cox. Here, expect Cox
+# to do at least as well as the forest, because Cox matches how the data were made.
 
 # ---- Load Base Data ----
 ml_data <- readRDS("Data/ml_teaching_data.rds")
@@ -194,6 +207,21 @@ cat("  Censored:", sum(ml_data$event == 0), "(", round(mean(ml_data$event == 0) 
 cat("  Median follow-up:", round(median(ml_data$follow_up_time), 1), "months\n")
 cat("  Median survival (events only):",
     round(median(ml_data$follow_up_time[ml_data$event == 1]), 1), "months\n")
+
+
+# ---- 2b: Train / Test Split ----
+# We hold out 30% of patients. Both models (Cox and RSF) are fitted on the
+# training patients only, and BOTH are scored on the SAME held-out patients.
+# Why: scoring a model on the patients it learned from flatters it (the model
+# has "seen the answers"). Comparing Cox scored on its training data against a
+# forest scored out-of-bag would also be an unfair race — different patients,
+# different rules. One shared test set makes the comparison fair.
+# (Kaplan-Meier curves in Section 3 are purely descriptive, so they use everyone.)
+set.seed(42)
+test_idx   <- sample(seq_len(nrow(ml_data)), size = round(0.30 * nrow(ml_data)))
+train_data <- ml_data[-test_idx, ]
+test_data  <- ml_data[test_idx, ]
+cat("Train patients:", nrow(train_data), "| Test patients:", nrow(test_data), "\n")
 
 
 # ============================================================ #
@@ -284,7 +312,7 @@ p_km_age <- survminer::ggsurvplot(
   xlab       = "Time (months)",
   ylab       = "Survival Probability",
   title      = "Kaplan-Meier by Age Group",
-  subtitle   = "Older patients have steeper drops — higher mortality at every time point.\nThis is the single strongest predictor of survival.",
+  subtitle   = "Older patients have steeper drops — higher mortality at every time point.\nSection 6b checks computationally which feature matters most.",
   ggtheme    = theme_ml,
   palette    = viridis::viridis(4),
   risk.table.height = 0.25
@@ -316,7 +344,8 @@ ggsave(file.path(out_dir, "03_km_age_group.png"), p_km_age$plot,
 # THE "PROPORTIONAL HAZARDS" ASSUMPTION:
 #   The model assumes hazard ratios are CONSTANT over time.
 #   If smoking doubles the hazard, it doubles it at month 1 AND
-#   at month 60. This can be violated — we'll check.
+#   at month 60. This can be violated — we'll check. (In this script it
+#   holds by construction, since we generated the data that way.)
 #
 # WHY COX PH IS THE WORKHORSE:
 #   - Handles censoring correctly
@@ -331,7 +360,8 @@ cox_formula <- as.formula(paste(
   paste(features, collapse = " + ")
 ))
 
-cox_model <- survival::coxph(cox_formula, data = ml_data)
+# Fit on the TRAINING patients only (see Section 2b).
+cox_model <- survival::coxph(cox_formula, data = train_data)
 
 cat("\nCox PH Model Summary:\n")
 print(summary(cox_model))
@@ -357,8 +387,10 @@ cox_tidy$term_clean <- forcats::fct_inorder(cox_tidy$term_clean)
 
 p_forest <- ggplot(cox_tidy, aes(x = estimate, y = term_clean)) +
   geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
-  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high),
-                 height = 0.3, color = "grey40") +
+  # geom_errorbarh() is deprecated in current ggplot2; geom_errorbar() with
+  # orientation = "y" draws the same horizontal interval bars.
+  geom_errorbar(aes(xmin = conf.low, xmax = conf.high),
+                orientation = "y", width = 0.3, color = "grey40") +
   geom_point(aes(color = significant), size = 3) +
   scale_color_manual(values = c("TRUE" = "#E53935", "FALSE" = "grey60"),
                      labels = c("TRUE" = "p < 0.05", "FALSE" = "Not significant"),
@@ -410,8 +442,20 @@ cat("Schoenfeld residuals plot saved\n")
 # model correctly predict who dies first?
 #   C = 0.5: random guessing. C = 1.0: perfect prediction.
 #   C > 0.7: considered useful in survival analysis.
-cox_c_index <- summary(cox_model)$concordance[1]
-cat("Cox C-index (concordance):", round(cox_c_index, 4),
+# (i) In-sample: scored on the training patients — optimistic, shown only to
+#     illustrate the gap.
+cox_c_train <- summary(cox_model)$concordance[1]
+# (ii) HELD-OUT: scored on test patients the model never saw. This is the
+#     honest number and the one we compare against the forest.
+# predict(type = "lp") gives each patient's linear predictor (higher = higher
+# hazard = expected to die sooner), so reverse = TRUE tells concordance() that
+# a higher score should go with a SHORTER survival time.
+test_data$cox_lp <- predict(cox_model, newdata = test_data, type = "lp")
+cox_c_index <- survival::concordance(
+  Surv(follow_up_time, event) ~ cox_lp, data = test_data, reverse = TRUE
+)$concordance
+cat("Cox C-index, training patients (optimistic):", round(cox_c_train, 4), "\n")
+cat("Cox C-index, held-out test patients:       ", round(cox_c_index, 4),
     "— survival equivalent of AUC\n")
 
 
@@ -437,7 +481,8 @@ cat("Cox C-index (concordance):", round(cox_c_index, 4),
 #   - No proportional hazards assumption
 #   - Automatically captures nonlinear effects and interactions
 #   - Handles many features without overfitting (like RF for classification)
-#   - Can be more accurate when PH assumption is violated
+#   - Can be more accurate when PH assumption is violated (not demonstrated
+#     here, because our synthetic data satisfy PH by construction)
 #
 # TRADEOFF:
 #   - Less interpretable than Cox PH (no simple hazard ratios)
@@ -446,10 +491,8 @@ cat("Cox C-index (concordance):", round(cox_c_index, 4),
 # ============================================================ #
 
 # ---- 5a: Fit Random Survival Forest ----
-# Use a subsample for speed — RSF is computationally heavy
-set.seed(42)
-rsf_sample_idx <- sample(1:nrow(ml_data), 10000)
-rsf_data <- ml_data[rsf_sample_idx, ]
+# Same training patients as the Cox model, so the comparison is fair.
+rsf_data <- train_data
 
 rsf_formula <- as.formula(paste(
   "Surv(follow_up_time, event) ~",
@@ -548,11 +591,19 @@ ggsave(file.path(out_dir, "07_rsf_individual_curves.png"), p_surv_curves,
 # ============================================================ #
 
 # ---- 6a: Compare C-indices ----
-# Cox C-index (already computed on full data)
-# RSF C-index (from the OOB error — out-of-bag, like RF)
-rsf_c_index <- 1 - rsf_model$err.rate[rsf_model$ntree]
+# Cox C-index: computed above on the held-out test patients.
+# RSF C-index: score the SAME test patients. predict() on the forest returns
+# a "mortality" score per patient (higher = higher risk), which we feed to the
+# identical concordance() call used for Cox.
+rsf_test_pred <- predict(rsf_model, newdata = test_data)
+test_data$rsf_risk <- rsf_test_pred$predicted
+rsf_c_index <- survival::concordance(
+  Surv(follow_up_time, event) ~ rsf_risk, data = test_data, reverse = TRUE
+)$concordance
+rsf_c_oob <- 1 - rsf_model$err.rate[rsf_model$ntree]  # forest's own OOB estimate
+cat("RSF out-of-bag C-index (training-side estimate):", round(rsf_c_oob, 4), "\n")
 
-cat("\nModel Comparison — C-index (concordance):\n")
+cat("\nModel Comparison — C-index on the SAME held-out test patients:\n")
 cat("  Cox PH:                 ", round(cox_c_index, 4), "\n")
 cat("  Random Survival Forest: ", round(rsf_c_index, 4), "\n")
 
@@ -569,8 +620,8 @@ p_c_compare <- ggplot(compare_c, aes(x = model, y = c_index, fill = model)) +
                                "Random Survival Forest" = "#E53935")) +
   scale_y_continuous(limits = c(0, 1), expand = expansion(mult = c(0, 0.1))) +
   labs(
-    title    = "Model Comparison — Concordance Index",
-    subtitle = "C-index = survival equivalent of AUC. 0.5 = random, 1.0 = perfect.\nHigher = better at ranking who dies first.",
+    title    = "Model Comparison — Concordance Index (held-out patients)",
+    subtitle = "C-index = survival equivalent of AUC. 0.5 = random, 1.0 = perfect.\nBoth models scored on the same test patients. Higher = better at ranking who dies first.",
     x = NULL, y = "C-index"
   ) +
   theme_ml +
@@ -582,10 +633,21 @@ ggsave(file.path(out_dir, "08_model_comparison_c_index.png"), p_c_compare,
 
 
 # ---- 6b: Cox vs RSF Variable Importance Comparison ----
-# Compare which features each model considers most important
+# Compare which features each model considers most important.
+# A raw coefficient is NOT comparable across features: age is measured in
+# years (coefficient per 1 YEAR) while a smoking dummy is 0/1 (coefficient for
+# the whole category), so |coef| would make age look tiny. We put numeric
+# features on a common footing by multiplying by their SD: |coef| x SD = the
+# change in log-hazard for a typical (1 SD) difference. Categorical dummies
+# already describe a whole-category contrast, so we keep their |coef|.
 cox_imp <- abs(coef(cox_model))
+sd_lookup <- sapply(train_data[features], function(x) if (is.numeric(x)) sd(x) else 1)
+cox_imp_scale <- ifelse(names(cox_imp) %in% names(sd_lookup),
+                        sd_lookup[names(cox_imp)], 1)
+cox_imp <- cox_imp * cox_imp_scale
 
-# For categorical variables with multiple dummy levels, sum their importance
+# For categorical variables with multiple dummy levels, keep the LARGEST
+# contrast (summing contrasts would reward factors merely for having many levels)
 cox_imp_df <- tibble(
   feature    = names(cox_imp),
   importance = as.numeric(cox_imp)
@@ -601,7 +663,7 @@ cox_imp_df <- tibble(
     )
   ) %>%
   dplyr::group_by(parent) %>%
-  dplyr::summarise(importance = sum(importance), .groups = "drop") %>%
+  dplyr::summarise(importance = max(importance), .groups = "drop") %>%
   dplyr::mutate(model = "Cox PH") %>%
   dplyr::rename(feature = parent)
 
@@ -630,14 +692,22 @@ ggsave(file.path(out_dir, "09_importance_comparison.png"), p_imp_compare,
        width = 11, height = 8, dpi = 150, bg = "white")
 
 
+# ---- 6c: Which feature matters most? (computed, not assumed) ----
+top_cox <- cox_imp_df$feature[which.max(cox_imp_df$importance)]
+top_rsf <- rsf_imp_df$feature[which.max(rsf_imp_df$importance)]
+cat("\nMost important feature — Cox PH:", top_cox, "| RSF:", top_rsf, "\n")
+
+
 # ============================================================ #
 # SECTION 7: SAVE RESULTS
 # ============================================================ #
 
 results_survival <- list(
   cox_model    = cox_model,
-  cox_c_index  = cox_c_index,
-  rsf_c_index  = rsf_c_index,
+  cox_c_index  = cox_c_index,     # held-out test patients
+  cox_c_train  = cox_c_train,     # in-sample, optimistic
+  rsf_c_index  = rsf_c_index,     # held-out test patients
+  rsf_c_oob    = rsf_c_oob,
   ph_test      = ph_test,
   cox_tidy     = cox_tidy,
   vimp         = vimp_df
@@ -656,8 +726,8 @@ cat("=== SURVIVAL ANALYSIS — SUMMARY ===\n")
 cat("Patients:", nrow(ml_data), "\n")
 cat("Events (deaths):", sum(ml_data$event), "(", round(mean(ml_data$event) * 100, 1), "%)\n")
 cat("Censored:", sum(ml_data$event == 0), "(", round(mean(ml_data$event == 0) * 100, 1), "%)\n")
-cat("Cox C-index:", round(cox_c_index, 4), "\n")
-cat("RSF C-index:", round(rsf_c_index, 4), "\n")
+cat("Cox C-index (held-out):", round(cox_c_index, 4), "\n")
+cat("RSF C-index (held-out):", round(rsf_c_index, 4), "\n")
 
 cat("\nWHAT WE LEARNED:\n")
 cat("1. Survival analysis models TIME-TO-EVENT, not just yes/no.\n")
@@ -675,13 +745,20 @@ cat("   No PH assumption needed, captures nonlinear effects, but less\n")
 cat("   interpretable. Each patient gets a full predicted survival curve.\n")
 cat("6. The C-INDEX is the survival equivalent of AUC: 'how often does\n")
 cat("   the model correctly rank who dies first?' 0.5 = random, 1.0 = perfect.\n")
-cat("7. Age is consistently the strongest predictor — both Cox and RSF agree.\n")
-cat("   Smoking, BMI, and blood pressure also matter, as expected clinically.\n")
+cat("7. Most important feature in THIS run (computed in Section 6c):\n")
+cat("   Cox PH ->", top_cox, "| RSF ->", top_rsf,
+    ifelse(top_cox == top_rsf, "(the models agree).\n", "(the models disagree).\n"))
+cat("8. Compare models on the SAME held-out patients. An in-sample Cox C-index\n")
+cat("   vs an out-of-bag forest C-index is not an apples-to-apples race.\n")
+cat("9. Our data satisfy proportional hazards BY CONSTRUCTION (we generated\n")
+cat("   them from a Weibull/PH model), so this script does not show when PH\n")
+cat("   fails. Cox is expected to do well here; with real data, test it.\n")
 
 cat("\nWHEN TO USE EACH METHOD:\n")
 cat("  Kaplan-Meier:  Descriptive plots, comparing subgroups, presentations\n")
 cat("  Cox PH:        When you need interpretable hazard ratios (publications)\n")
-cat("  RSF:           When PH assumption fails or you want max prediction accuracy\n")
+cat("  RSF:           When PH assumption fails (check cox.zph) or for flexible\n")
+cat("                 nonlinear modelling — compare on held-out data first\n")
 
 cat("\nHOW THIS CONNECTS TO OTHER SCRIPTS:\n")
 cat("  - Scripts 01-06 (Classification): Predict 0/1. Survival predicts time.\n")

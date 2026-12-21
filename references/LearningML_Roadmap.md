@@ -3,8 +3,7 @@
 This file records three things: the new LLM track (notebooks 21–26), a review of the
 existing scripts and notebooks, and which ideas from Stefan Jansen's
 [machine-learning-for-trading](https://github.com/stefan-jansen/machine-learning-for-trading)
-repo are worth bringing in. The review was done by reading the code (R was not run), so
-treat each finding as "very likely" until you have run the script.
+repo are worth bringing in.
 
 ---
 
@@ -33,6 +32,26 @@ section 4 for what to do with them.
 ---
 
 ## 2. Review of the existing scripts and notebooks
+
+**Status: fixed (December 2026).** The items under "Fix first" and "Fix next" below were
+addressed, and notebooks 16–18 were split into short markdown + code steps. Every R script
+(00–15) and notebook (16–26) was then run end to end on Linux with R 4.3.3 (ggplot2 4.0.5,
+xgboost 3.2.1) and Python 3.13. Running them turned up a few more problems, also fixed:
+
+- `vip` (loaded by 02, never used) was removed from CRAN in July 2026, so 02 stopped at
+  install. It is no longer loaded.
+- `SHAPforxgboost`'s summary plot fails with current xgboost/ggplot2; 04 now computes SHAP
+  with `predict(..., predcontrib = TRUE)` and draws the plot itself. xgboost 3.x names the
+  baseline column `(Intercept)` instead of `BIAS`; 04 and 11 handle both.
+- The new k-NN in 05 crashes R for k above ~400 (a fixed buffer in caret's C code), so its
+  k grid stops at 401.
+- 04 copied XGBoost's accuracy, precision and recall into the GBM row that 15 reads; GBM now
+  shows NA there.
+- The review's claim that `as.character(arima_model)` is garbled was wrong (it prints
+  "ARIMA(p,d,q)..."); 10 uses it in both titles.
+
+Notebook 18's live OpenAI calls were not run (no key here); everything else in it was.
+The "Modernise" items other than ggplot2 and the notebook setup cells are still open.
 
 ### Fix first (bugs that change results or stop a script)
 
@@ -124,9 +143,9 @@ optional extras for 10 and 16.
 
 ## 4. Suggested next steps
 
-1. Fix the "fix first" table (05 rewrite, leakage in 12/16/18, stale paths).
-2. Fill notebook 19 with the synthetic-data lesson above. Notebook 20 (Agentic AI) is now
+1. Fill notebook 19 with the synthetic-data lesson above. Notebook 20 (Agentic AI) is now
    covered by 26; either delete 20 or make it a short API-based follow-up to 26 using a
    provider's native tool calling.
-3. Add 27 (validation and leakage) and 28 (conformal and calibration), the two trading-repo
+2. Add 27 (validation and leakage) and 28 (conformal and calibration), the two trading-repo
    ideas with the most value for health models.
+3. Work through the remaining "Modernise" items (for example `randomForest` → `ranger`).

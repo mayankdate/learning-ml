@@ -5,7 +5,13 @@
 # Comment out any line to skip that script.
 # ============================================================ #
 
-setwd(dirname(dirname(rstudioapi::getActiveDocumentContext()$path)))
+# ---- Working directory ----
+# All paths below are relative to the project root (the folder that holds the
+# .Rproj file). here::here() finds that folder from wherever you run the script
+# (RStudio, VS Code, or the command line), unlike rstudioapi, which only works
+# inside RStudio. Each sourced script also calls setwd(here::here()) itself.
+pacman::p_load(here)
+setwd(here::here())
 
 # ---- Phase 1: Foundations ----
 source("Scripts/00. CreateDummyData.R")

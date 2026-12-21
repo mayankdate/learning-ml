@@ -10,7 +10,8 @@
 #   1. Simple averaging — average predictions from multiple models
 #   2. Weighted averaging — weight models by their CV performance
 #   3. Stacking — train a "meta-learner" on top of base models
-#   4. Super Learner — the optimal, theoretically-grounded version
+#   4. Super Learner-style stacking — theoretically grounded (see Section 1
+#      for how our hand-built version differs from the canonical one)
 #
 # This script is SELF-CONTAINED — trains all base models internally.
 # Target: heart_disease (binary: 0/1)
@@ -29,10 +30,16 @@ pacman::p_load(
   ranger,       # Fast Random Forest
   xgboost,      # XGBoost
   nnet,         # Neural network
-  e1071         # SVM
+  e1071,        # SVM
+  here          # Finds the project root folder (see setwd below)
 )
 
-setwd(dirname(dirname(rstudioapi::getActiveDocumentContext()$path)))
+# ---- Working directory ----
+# All paths below are relative to the project root (the folder that holds the
+# .Rproj file). here::here() finds that folder from wherever you run the script
+# (RStudio, VS Code, or the command line), unlike rstudioapi, which only works
+# inside RStudio.
+setwd(here::here())
 dir.create("Outputs/Ensemble_SuperLearner", showWarnings = FALSE, recursive = TRUE)
 out_dir <- "Outputs/Ensemble_SuperLearner"
 
@@ -89,9 +96,13 @@ col_pos  <- "#F44336"
 # 3. STACKING (Super Learner):
 #    Train a META-MODEL that learns how to best combine the base
 #    models. The meta-model sees each base model's prediction as
-#    a FEATURE and learns which models to trust in which situations.
-#    This is the most powerful approach — it can learn "trust XGBoost
-#    for old patients but Random Forest for young patients."
+#    a FEATURE and learns one global set of weights for combining them.
+#    NOTE: our meta-learner only sees the predictions, NOT patient
+#    characteristics such as age. So it learns ONE overall recipe
+#    ("trust XGBoost a lot, the SVM a little") for every patient. It
+#    CANNOT learn "trust XGBoost for old patients but Random Forest for
+#    young patients" — to do that you would also feed it covariates like
+#    age (or use a model with interactions between age and predictions).
 #
 # WHY ENSEMBLES WORK:
 #   Each model makes different mistakes. If the mistakes are
@@ -99,11 +110,29 @@ col_pos  <- "#F44336"
 #   This is the same principle as Random Forest (averaging trees)
 #   but applied at the MODEL level instead of the tree level.
 #
-# THE SUPER LEARNER GUARANTEE:
-#   Under mild conditions, the Super Learner performs asymptotically
-#   as well as the BEST possible weighted combination of the base
-#   models. You can't do worse than the best individual model
-#   (in theory). In practice, it usually does better.
+# THE SUPER LEARNER "ORACLE" RESULT (a theory result, not a promise):
+#   For the canonical Super Learner (van der Laan et al. 2007), theory says
+#   that as the sample size grows, its performance approaches that of the
+#   best weighted combination of the base models that you could have
+#   picked if you knew the truth in advance (the "oracle"). This is an
+#   ASYMPTOTIC result (it holds in the limit of lots of data) and it
+#   relies on conditions. In a finite dataset like ours, a stacked model
+#   can still be slightly worse than its best base model, because the
+#   weights themselves are estimated from noisy data.
+#
+# STACKING vs the CANONICAL SUPER LEARNER (a naming note):
+#   What we build in this script is best called STACKING. The canonical
+#   Super Learner is stacking with specific choices: the meta-learner is a
+#   CONVEX combination of the base models (weights >= 0 that sum to 1,
+#   usually fit by non-negative least squares, NNLS), and the CV scheme is
+#   the one the theory is built around. Our meta-learner is a ridge
+#   logistic regression, whose coefficients can be negative and do not
+#   sum to 1, so they are NOT weights in the strict sense. In R, the
+#   `SuperLearner` package implements the canonical version, e.g.
+#     SuperLearner::SuperLearner(Y, X, family = binomial(),
+#                                SL.library = c("SL.glm", "SL.ranger"),
+#                                method = "method.NNLS")
+#   We write the steps by hand here so you can see every moving part.
 # ============================================================ #
 
 
@@ -291,68 +320,18 @@ cat("Simple Average AUC:", avg_auc, "\n")
 
 
 # ============================================================ #
-# SECTION 5: ENSEMBLE METHOD 2 — WEIGHTED AVERAGE
+# SECTION 4B: OUT-OF-FOLD (CROSS-VALIDATED) PREDICTIONS
 # ============================================================ #
 #
-# Weight each model by its individual AUC. Better models get more say.
-# Normalize weights so they sum to 1.
+# We need honest predictions on the TRAINING patients, i.e. predictions made
+# by models that never saw those patients. We make them by K-fold CV: for
+# each fold, train on the other folds and predict the held-out fold.
+# They are used for TWO things below:
+#   - Section 5: choosing the weighted-average weights
+#   - Section 6: training the stacking meta-learner
+# Why not use the test set for this? See Section 5.
 
-individual_aucs <- c(
-  glmnet = as.numeric(pROC::auc(pROC::roc(test_y, glmnet_test_probs, quiet = TRUE))),
-  rf     = as.numeric(pROC::auc(pROC::roc(test_y, rf_test_probs, quiet = TRUE))),
-  xgb    = as.numeric(pROC::auc(pROC::roc(test_y, xgb_test_probs, quiet = TRUE))),
-  nn     = as.numeric(pROC::auc(pROC::roc(test_y, nn_test_probs, quiet = TRUE))),
-  svm    = as.numeric(pROC::auc(pROC::roc(test_y, svm_test_probs, quiet = TRUE)))
-)
-
-# Normalize to weights
-weights <- individual_aucs / sum(individual_aucs)
-
-cat("Model weights (AUC-proportional):\n")
-print(round(weights, 3))
-
-weighted_test_probs <- (weights["glmnet"] * glmnet_test_probs +
-                          weights["rf"] * rf_test_probs +
-                          weights["xgb"] * xgb_test_probs +
-                          weights["nn"] * nn_test_probs +
-                          weights["svm"] * svm_test_probs)
-
-weighted_auc <- round(as.numeric(pROC::auc(pROC::roc(test_y, weighted_test_probs, quiet = TRUE))), 4)
-cat("Weighted Average AUC:", weighted_auc, "\n")
-
-
-# ============================================================ #
-# SECTION 6: ENSEMBLE METHOD 3 — STACKING (SUPER LEARNER)
-# ============================================================ #
-#
-# WHAT IS STACKING?
-#   Train a META-LEARNER that takes base model predictions as inputs
-#   and learns the OPTIMAL way to combine them.
-#
-# THE KEY INSIGHT: We can't use the base models' training predictions
-#   to train the meta-learner — that would be data leakage (the base
-#   models already saw those patients). Instead we use CROSS-VALIDATED
-#   predictions: for each patient, the prediction comes from a model
-#   that NEVER saw that patient during training.
-#
-# HOW IT WORKS (Super Learner algorithm):
-#   1. Split training data into K folds
-#   2. For each fold k:
-#      a. Train each base model on all folds EXCEPT k
-#      b. Predict on fold k (out-of-fold predictions)
-#   3. Stack all out-of-fold predictions → each patient has a
-#      prediction from each model, and that model never saw them
-#   4. Train a meta-learner (e.g., logistic regression) on these
-#      out-of-fold predictions to learn optimal weights
-#   5. For final predictions: train all base models on full training
-#      data, get predictions, feed to meta-learner
-#
-# WHY THIS IS POWERFUL:
-#   - Learns which models to trust for which types of patients
-#   - Can't do worse than the best individual model (asymptotically)
-#   - No manual weight selection needed
-
-# ---- 6a: Generate Cross-Validated Predictions ----
+# ---- Generate Cross-Validated Predictions ----
 set.seed(42)
 n_folds  <- 5
 fold_ids <- caret::createFolds(train_y, k = n_folds, list = FALSE, returnTrain = FALSE)
@@ -402,7 +381,8 @@ for (k in 1:n_folds) {
   fold_dtrain <- xgboost::xgb.DMatrix(fold_train_mat, label = fold_train_y)
   fold_xgb <- xgboost::xgb.train(
     params = xgb_params, data = fold_dtrain,
-    nrounds = min(best_iter, 300), verbose = 0
+    nrounds = best_iter, verbose = 0  # same number of rounds as the final model, so
+    # the out-of-fold predictions mimic the model we actually deploy
   )
   fold_dval <- xgboost::xgb.DMatrix(fold_val_mat)
   oof_predictions[fold_val_idx, "xgb"] <- predict(fold_xgb, newdata = fold_dval)
@@ -425,10 +405,106 @@ for (k in 1:n_folds) {
 cat("Out-of-fold predictions complete\n")
 cat("Correlation between base model OOF predictions:\n")
 print(round(cor(oof_predictions), 3))
+# Report the ACTUAL numbers rather than assuming models disagree: if these
+# are all high (say > 0.9) the models make similar predictions and stacking
+# has little room to help; lower values mean more diverse errors to combine.
+off_diag <- cor(oof_predictions)[upper.tri(cor(oof_predictions))]
+cat("Mean pairwise correlation:", round(mean(off_diag), 3),
+    "| min:", round(min(off_diag), 3), "| max:", round(max(off_diag), 3), "\n")
+
+
+
+# ============================================================ #
+# SECTION 5: ENSEMBLE METHOD 2 — WEIGHTED AVERAGE
+# ============================================================ #
+#
+# Weight each model by its individual AUC. Better models get more say.
+# Normalize weights so they sum to 1.
+#
+# LEAKAGE WARNING (a classic mistake): the weights must NOT be computed from
+# the TEST set. If we measured each model's AUC on the test set, chose the
+# weights from those numbers, and then scored the ensemble on the SAME test
+# set, the test answers would have influenced the ensemble itself. The
+# reported AUC would be optimistic, because the weights were tuned to that
+# particular test sample. Test data may only be used ONCE, at the very end,
+# to score a finished recipe.
+# Instead we derive the weights from the out-of-fold predictions on the
+# TRAINING data (Section 4B), which never touch the test set.
+
+oof_aucs <- c(
+  glmnet = as.numeric(pROC::auc(pROC::roc(train_y, oof_predictions[, "glmnet"], quiet = TRUE))),
+  rf     = as.numeric(pROC::auc(pROC::roc(train_y, oof_predictions[, "rf"], quiet = TRUE))),
+  xgb    = as.numeric(pROC::auc(pROC::roc(train_y, oof_predictions[, "xgb"], quiet = TRUE))),
+  nn     = as.numeric(pROC::auc(pROC::roc(train_y, oof_predictions[, "nn"], quiet = TRUE))),
+  svm    = as.numeric(pROC::auc(pROC::roc(train_y, oof_predictions[, "svm"], quiet = TRUE)))
+)
+
+# Test-set AUCs of the individual models: used ONLY for reporting/comparison,
+# never for choosing weights.
+individual_aucs <- c(
+  glmnet = as.numeric(pROC::auc(pROC::roc(test_y, glmnet_test_probs, quiet = TRUE))),
+  rf     = as.numeric(pROC::auc(pROC::roc(test_y, rf_test_probs, quiet = TRUE))),
+  xgb    = as.numeric(pROC::auc(pROC::roc(test_y, xgb_test_probs, quiet = TRUE))),
+  nn     = as.numeric(pROC::auc(pROC::roc(test_y, nn_test_probs, quiet = TRUE))),
+  svm    = as.numeric(pROC::auc(pROC::roc(test_y, svm_test_probs, quiet = TRUE)))
+)
+
+# Normalize the OUT-OF-FOLD AUCs to weights
+weights <- oof_aucs / sum(oof_aucs)
+
+cat("Model weights (out-of-fold-AUC-proportional):\n")
+print(round(weights, 3))
+
+weighted_test_probs <- (weights["glmnet"] * glmnet_test_probs +
+                          weights["rf"] * rf_test_probs +
+                          weights["xgb"] * xgb_test_probs +
+                          weights["nn"] * nn_test_probs +
+                          weights["svm"] * svm_test_probs)
+
+weighted_auc <- round(as.numeric(pROC::auc(pROC::roc(test_y, weighted_test_probs, quiet = TRUE))), 4)
+cat("Weighted Average AUC:", weighted_auc, "\n")
+
+
+# ============================================================ #
+# SECTION 6: ENSEMBLE METHOD 3 — STACKING (SUPER LEARNER)
+# ============================================================ #
+#
+# WHAT IS STACKING?
+#   Train a META-LEARNER that takes base model predictions as inputs
+#   and learns the OPTIMAL way to combine them.
+#
+# THE KEY INSIGHT: We can't use the base models' training predictions
+#   to train the meta-learner — that would be data leakage (the base
+#   models already saw those patients). Instead we use CROSS-VALIDATED
+#   predictions: for each patient, the prediction comes from a model
+#   that NEVER saw that patient during training.
+#
+# HOW IT WORKS (Super Learner algorithm):
+#   1. Split training data into K folds
+#   2. For each fold k:
+#      a. Train each base model on all folds EXCEPT k
+#      b. Predict on fold k (out-of-fold predictions)
+#   3. Stack all out-of-fold predictions → each patient has a
+#      prediction from each model, and that model never saw them
+#   4. Train a meta-learner (e.g., logistic regression) on these
+#      out-of-fold predictions to learn good combination weights
+#   5. For final predictions: train all base models on full training
+#      data, get predictions, feed to meta-learner
+#
+# WHY THIS IS POWERFUL:
+#   - Learns how much to trust each model overall (not per patient type,
+#     unless you add covariates to the meta-learner)
+#   - With enough data it approaches the best combination of the base
+#     models (asymptotic theory — not a guarantee in a finite sample)
+#   - No manual weight selection needed
+
+# ---- 6a: (done above) Out-of-fold predictions ----
+# The cross-validated predictions were generated in Section 4B, because the
+# weighted average (Section 5) also needs them. We reuse `oof_predictions`.
 
 
 # ---- 6b: Train Meta-Learner ----
-# The meta-learner is a simple model that learns optimal weights.
+# The meta-learner is a simple model that learns combination weights.
 # We use logistic regression (via glmnet with alpha=0 for stability).
 # The INPUTS are the 5 base model predictions.
 # The TARGET is the actual outcome.
@@ -446,6 +522,11 @@ meta_coefs <- as.numeric(coef(meta_model, s = "lambda.min"))
 names(meta_coefs) <- c("(Intercept)", colnames(oof_predictions))
 cat("\nMeta-learner coefficients (log-odds scale):\n")
 print(round(meta_coefs, 3))
+# These are log-odds coefficients from a ridge logistic regression. Unlike
+# the canonical Super Learner (convex NNLS weights), they can be negative and
+# need not sum to 1. Highly correlated inputs can also get unstable or
+# offsetting coefficients — read them as "how the recipe is built", not as a
+# precise ranking of model quality.
 
 
 # ---- 6c: Generate Final Stacked Predictions ----
@@ -536,7 +617,7 @@ p_roc <- ggplot(roc_data, aes(x = fpr, y = tpr, color = model)) +
   )) +
   labs(
     title    = "ROC Curves — Logistic vs XGBoost vs Super Learner",
-    subtitle = "Shows the simplest model, the best individual model, and the stacked ensemble.\nThe Super Learner curve should be at or above the best individual.",
+    subtitle = "Shows the simplest model, the best individual model, and the stacked ensemble.\nThe stacked curve is often close to the best individual one; it is not guaranteed to beat it.",
     x = "False Positive Rate", y = "True Positive Rate", color = "Model"
   ) +
   theme_ml
@@ -549,6 +630,9 @@ ggsave(file.path(out_dir, "02_roc_comparison.png"), p_roc,
 # ---- 7d: Base Model Correlation Heatmap ----
 # Low correlation between models = more benefit from combining.
 # High correlation = models agree, so ensemble adds little.
+# Look at the printed/plotted numbers rather than assuming: our models were
+# all trained on the same features, so their predictions may well be
+# highly correlated.
 cor_mat <- cor(oof_predictions)
 
 cor_df <- as.data.frame(as.table(cor_mat))
@@ -561,7 +645,7 @@ p_cor <- ggplot(cor_df, aes(x = Model1, y = Model2, fill = correlation)) +
                        midpoint = 0.5, limits = c(0, 1)) +
   labs(
     title    = "Base Model Prediction Correlation",
-    subtitle = "Low correlation = models make different mistakes = more ensemble benefit.\nHigh correlation = models agree = less improvement from combining.",
+    subtitle = "Out-of-fold predictions on training data. Lower correlation = more diverse errors = more room for ensemble benefit.\nHigh correlation = models agree = less improvement from combining.",
     x = NULL, y = NULL, fill = "Correlation"
   ) +
   theme_ml +
@@ -665,16 +749,17 @@ cat("    so averaging them out cancels uncorrelated errors.\n")
 cat("2.  SIMPLE AVERAGING is surprisingly effective. Just average all\n")
 cat("    predictions with equal weight — no tuning needed.\n")
 cat("3.  WEIGHTED AVERAGING gives more say to better models. Weights\n")
-cat("    are proportional to each model's AUC.\n")
-cat("4.  STACKING (Super Learner) trains a META-LEARNER that learns\n")
-cat("    the optimal combination. It uses CROSS-VALIDATED predictions\n")
+cat("    are proportional to each model's OUT-OF-FOLD AUC (never test AUC,\n")
+cat("    which would leak test information into the ensemble).\n")
+cat("4.  STACKING (a Super Learner-style ensemble) trains a META-LEARNER\n")
+cat("    that learns a good combination. It uses CROSS-VALIDATED predictions\n")
 cat("    to avoid data leakage — each patient's prediction comes from\n")
 cat("    a model that never saw them during training.\n")
 cat("5.  MODEL DIVERSITY matters more than individual model quality.\n")
 cat("    Combining 5 models that all agree adds nothing. Combining\n")
 cat("    models with different strengths (linear + tree + neural) helps.\n")
-cat("6.  The correlation heatmap shows how similar base model predictions\n")
-cat("    are. Low correlation = high ensemble benefit.\n")
+cat("6.  The correlation matrix shows how similar base model predictions\n")
+cat("    are (mean:", round(mean(off_diag), 3), "). Lower = more ensemble benefit.\n")
 cat("7.  The Super Learner's meta-coefficients show which models it\n")
 cat("    trusts most. This often reveals that one or two models dominate.\n")
 cat("8.  In practice, the improvement from ensembling over the best\n")
@@ -684,7 +769,7 @@ cat("    For high-stakes applications, every fraction matters.\n")
 cat("\nWHEN TO USE ENSEMBLES:\n")
 cat("  Simple average: Quick improvement, no extra tuning\n")
 cat("  Weighted average: When models have very different quality\n")
-cat("  Super Learner: When you need maximum performance, research settings\n")
+cat("  Stacking / Super Learner: When you need maximum performance, research settings\n")
 cat("  Skip ensembles: When interpretability matters more than accuracy\n")
 
 cat("\nHOW THIS CONNECTS TO OTHER SCRIPTS:\n")

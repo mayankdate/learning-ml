@@ -24,10 +24,17 @@ gc()
 # ---- Packages ----
 pacman::p_load(
   dplyr, tidyr, stringr, forcats, tibble, purrr,
-  ggplot2, patchwork, scales, viridis
+  ggplot2, patchwork, scales, viridis,
+  ggrepel,      # Non-overlapping text labels (used in the tradeoff plot)
+  here          # Finds the project root folder (see setwd below)
 )
 
-setwd(dirname(dirname(rstudioapi::getActiveDocumentContext()$path)))
+# ---- Working directory ----
+# All paths below are relative to the project root (the folder that holds the
+# .Rproj file). here::here() finds that folder from wherever you run the script
+# (RStudio, VS Code, or the command line), unlike rstudioapi, which only works
+# inside RStudio.
+setwd(here::here())
 dir.create("Outputs/Deep_Learning_Concepts", showWarnings = FALSE, recursive = TRUE)
 out_dir <- "Outputs/Deep_Learning_Concepts"
 
@@ -280,7 +287,10 @@ ggsave(file.path(out_dir, "02_cnn_convolution_demo.png"), p_cnn_demo,
 #     Input gate: "How much of the new input should I store?"
 #     Output gate: "How much of the memory should I output now?"
 #   These gates are learned — the network decides what to remember
-#   and what to forget. This solves the vanishing gradient problem.
+#   and what to forget. This MITIGATES the vanishing gradient problem
+#   (it makes long memories much easier to keep), but does not eliminate it:
+#   LSTMs still struggle on very long sequences, which is one reason
+#   Transformers took over.
 #
 # EXAMPLE — PROCESSING A SENTENCE:
 #   Input: "The patient with a history of smoking was diagnosed with..."
@@ -292,8 +302,8 @@ ggsave(file.path(out_dir, "02_cnn_convolution_demo.png"), p_cnn_demo,
 #   ...
 #   Step 12: "diagnosed with..." → use the stored smoking fact to predict
 #
-#   The LSTM remembers "smoking" from step 8 even when predicting
-#   at step 12, because the forget gate kept that information alive.
+#   The LSTM CAN remember "smoking" from step 8 even when predicting
+#   at step 12, because the forget gate can keep that information alive.
 
 # ---- 4a: Visualize RNN Hidden State Over a Sequence ----
 # Simulate how a hidden state evolves as it processes a sequence
@@ -342,15 +352,19 @@ ggsave(file.path(out_dir, "03_rnn_hidden_state.png"), p_rnn,
 
 
 # ---- 4b: LSTM Gates Concept Diagram ----
-# Visualize how LSTM gates control information flow
+# Visualize how LSTM gates control information flow.
+# IMPORTANT: the gate values below are HAND-PICKED, ILLUSTRATIVE numbers that
+# we typed in to tell a story. They are NOT output from a trained LSTM. In a
+# real LSTM the gates are computed from the data and are rarely this tidy.
 gate_demo <- tibble(
   step = rep(1:12, 3),
   gate = rep(c("Forget Gate", "Input Gate", "Output Gate"), each = 12),
   value = c(
     # Forget gate: high = keep memory, low = forget
-    c(0.9, 0.9, 0.8, 0.3, 0.3, 0.9, 0.9, 0.9, 0.9, 0.9, 0.7, 0.5),
+    c(0.9, 0.9, 0.8, 0.3, 0.3, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9),
     # Input gate: high when new important info arrives
-    c(0.2, 0.8, 0.3, 0.9, 0.2, 0.1, 0.7, 0.1, 0.1, 0.8, 0.3, 0.2),
+    # (spikes at 'diabetes' = step 6 and 'smoking' = step 12)
+    c(0.2, 0.4, 0.1, 0.3, 0.1, 0.9, 0.1, 0.2, 0.1, 0.3, 0.1, 0.9),
     # Output gate: high when memory should influence prediction
     c(0.3, 0.4, 0.5, 0.3, 0.2, 0.3, 0.6, 0.4, 0.3, 0.5, 0.8, 0.9)
   )
@@ -366,8 +380,8 @@ p_gates <- ggplot(gate_demo, aes(x = step, y = value, fill = gate)) +
                                "Output Gate" = "#1565C0")) +
   scale_x_continuous(breaks = 1:12, labels = words) +
   labs(
-    title    = "LSTM Gates — Controlling Memory Flow",
-    subtitle = "Forget gate (red): keep or discard old memory. Input gate (green): store new info.\nOutput gate (blue): use memory for current prediction.\nHigh values at 'diabetes' and 'smoking' = the LSTM stores these critical facts.",
+    title    = "LSTM Gates — Controlling Memory Flow (illustrative values)",
+    subtitle = "Hand-picked numbers for teaching, NOT from a trained model.\nForget gate (red): keep or discard old memory. Input gate (green): store new info.\nOutput gate (blue): use memory for current prediction.\nThe input gate spikes at 'diabetes' and 'smoking' (storing them) while the forget gate stays high (keeping them).",
     x = "Input Token", y = "Gate Activation (0-1)", fill = NULL
   ) +
   theme_ml +
@@ -402,7 +416,12 @@ ggsave(file.path(out_dir, "04_lstm_gates.png"), p_gates,
 #   1. PARALLEL: All words processed at once (fast on GPUs)
 #   2. LONG-RANGE: Word 1 can directly attend to word 100
 #      (RNNs must pass info through 99 intermediate steps)
-#   3. INTERPRETABLE: Attention weights show what the model "focuses on"
+#   3. (CONTESTED) INTERPRETABLE?: Attention weights can be inspected to
+#      see what the model "focuses on", and this is often shown in demos.
+#      But researchers disagree on whether attention weights are a faithful
+#      EXPLANATION of the model's decision (see Jain & Wallace 2019,
+#      "Attention is not Explanation"; Wiegreffe & Pinter 2019, "Attention
+#      is not not Explanation"). Treat the heatmaps as a clue, not proof.
 #
 # THE TRANSFORMER ARCHITECTURE:
 #   Input tokens → Embedding (words → numbers)
@@ -422,7 +441,24 @@ ggsave(file.path(out_dir, "04_lstm_gates.png"), p_gates,
 #     audio, protein sequences, and more
 
 # ---- 5a: Attention Heatmap — Toy Example ----
-# Simulate attention weights for a clinical sentence
+# Simulate attention weights for a clinical sentence.
+#
+# IMPORTANT: this matrix is HAND-MADE for illustration. A real transformer
+# does not hold random numbers with a few boosted entries — it COMPUTES the
+# weights. For the real mechanism, see notebook
+# "22. LLM_Transformer_From_Scratch.ipynb". In short, for each word:
+#   - the word is turned into three vectors: a Query (Q: "what am I looking
+#     for?"), a Key (K: "what do I contain?") and a Value (V: "what do I
+#     pass on?");
+#   - the attention weights are softmax(Q Kᵀ / sqrt(d)), where d is the
+#     size of the key vectors (dividing by sqrt(d) keeps the numbers
+#     tame so the softmax does not saturate); each row sums to 1;
+#   - the output for a word is the weights times V (a weighted average);
+#   - in a GPT-style (decoder) model a CAUSAL MASK blocks each word from
+#     looking at words that come AFTER it, so it can only predict forward.
+#     BERT-style (encoder) models have no such mask, so a word can look both
+#     ways; our toy "elevated" -> "blood" (a later word) is therefore
+#     BERT-like, not GPT-like.
 sentence <- c("Patient", "with", "diabetes", "and", "smoking",
               "has", "elevated", "blood", "pressure")
 n_words <- length(sentence)
@@ -447,18 +483,20 @@ attention_matrix <- attention_matrix / rowSums(attention_matrix)
 
 attn_df <- expand.grid(query = sentence, key = sentence)
 attn_df$weight <- as.vector(attention_matrix)
-attn_df$query <- factor(attn_df$query, levels = sentence)
-attn_df$key   <- factor(attn_df$key, levels = rev(sentence))
+# Rows (y axis, top to bottom) = the word that is asking (query).
+# Columns (x axis) = the word being looked at (key). Each ROW sums to 1.
+attn_df$query <- factor(attn_df$query, levels = rev(sentence))
+attn_df$key   <- factor(attn_df$key, levels = sentence)
 
-p_attention <- ggplot(attn_df, aes(x = query, y = key, fill = weight)) +
+p_attention <- ggplot(attn_df, aes(x = key, y = query, fill = weight)) +
   geom_tile(color = "white") +
   geom_text(aes(label = ifelse(weight > 0.12, round(weight, 2), "")),
             size = 3, fontface = "bold") +
   scale_fill_gradient(low = "white", high = "#E53935", name = "Attention\nWeight") +
   labs(
-    title    = "Self-Attention Heatmap — What Each Word 'Looks At'",
-    subtitle = "Each row = one word asking 'which other words should I pay attention to?'\nBright red = high attention. 'elevated' strongly attends to 'blood' and 'pressure'.\nThis is how Transformers (GPT, BERT) understand context.",
-    x = "Query (the word asking)", y = "Key (the word being attended to)"
+    title    = "Self-Attention Heatmap — What Each Word 'Looks At' (toy values)",
+    subtitle = "Hand-made illustrative weights, NOT from a trained model. Each ROW = one word asking\n'which other words should I pay attention to?' (each row sums to 1).\nBright red = high attention: here 'elevated' attends strongly to 'blood' and 'pressure'.",
+    x = "Key (the word being attended to)", y = "Query (the word asking)"
   ) +
   theme_ml +
   theme(panel.grid = element_blank(),
@@ -482,7 +520,7 @@ framework_df <- tibble(
   best_model    = c("XGBoost/RF\n(NOT deep learning)", "CNN\n(ResNet, EfficientNet)",
                     "LSTM/GRU\nor Transformer", "Transformer\n(BERT, GPT)",
                     "Vision Transformer\n+ LLM"),
-  why           = c("Trees handle tabular\nbetter than neural nets",
+  why           = c("Trees often match or beat\nneural nets on tables",
                     "Convolutions detect\nlocal spatial patterns",
                     "Memory captures\ntemporal dependencies",
                     "Attention understands\nlong-range context",
@@ -515,6 +553,10 @@ ggsave(file.path(out_dir, "06_architecture_decision.png"), p_framework,
 
 
 # ---- 6b: Performance vs Interpretability Tradeoff ----
+# CAUTION: the performance and interpretability numbers below are ILLUSTRATIVE
+# (made-up scores on a 0-1 scale to show the general pattern). They are not
+# measured results, and "performance" depends heavily on the task: on many
+# tabular problems a random forest or XGBoost beats a deep network.
 tradeoff_df <- tibble(
   model = c("Linear/Logistic\nRegression", "Decision\nTree", "Random\nForest",
             "XGBoost", "Neural\nNetwork", "Deep CNN/\nTransformer"),
@@ -531,12 +573,13 @@ p_tradeoff <- ggplot(tradeoff_df, aes(x = interpretability, y = performance)) +
                            max.overlaps = 10) +
   scale_color_manual(values = c("Simple" = "#43A047", "Ensemble" = "#1565C0",
                                 "Neural" = "#E53935")) +
-  scale_x_reverse() +
+  # (No axis reversal: the x axis runs left = less interpretable to
+  # right = more interpretable, so the labels and captions match the plot.)
   labs(
-    title    = "The Fundamental Tradeoff — Performance vs Interpretability",
-    subtitle = "Moving right → more interpretable but less powerful.\nMoving up → better predictions but harder to explain.\nDeep learning lives in the top-left: powerful but opaque.",
-    x = "Interpretability (← less | more →)",
-    y = "Typical Performance on Complex Tasks",
+    title    = "The Typical Tradeoff — Performance vs Interpretability (illustrative)",
+    subtitle = "Illustrative scores, not measured results.\nMoving right → more interpretable (often less powerful on complex tasks).\nMoving up → better predictions on complex tasks, but harder to explain.\nDeep learning sits at the top-left: powerful but opaque.",
+    x = "Interpretability (← less | more →), illustrative",
+    y = "Typical Performance on Complex Tasks (illustrative)",
     color = "Model Type"
   ) +
   theme_ml
@@ -547,15 +590,20 @@ ggsave(file.path(out_dir, "07_performance_vs_interpretability.png"), p_tradeoff,
 
 
 # ---- 6c: Model Parameters Scale ----
-# Show the exponential growth in model size over time
+# Show the exponential growth in model size over time.
+# SOURCES AND CAVEATS: ResNet-50 (~25 million), BERT-base (~110 million) and
+# GPT-3 (175 billion) have published parameter counts. OpenAI has NOT
+# published GPT-4's size: the ~1.8 trillion figure that circulates is an
+# unconfirmed rumour, so we label it an ESTIMATE. Our own models' counts
+# (15 / 5000 / 500) are rough orders of magnitude, not exact.
 scale_df <- tibble(
   model = c("Logistic Reg\n(Script 01)", "XGBoost\n(Script 04)",
             "Our nnet\n(Script 06)", "ResNet-50\n(2015)",
-            "BERT\n(2018)", "GPT-3\n(2020)", "GPT-4\n(2023)"),
+            "BERT\n(2018)", "GPT-3\n(2020)", "GPT-4\n(2023, unconfirmed est.)"),
   params = c(15, 5000, 500, 2.5e7, 1.1e8, 1.75e11, 1.8e12),
   year = c(NA, NA, NA, 2015, 2018, 2020, 2023),
   type = c("This Project", "This Project", "This Project",
-           "Published", "Published", "Published", "Published")
+           "Published", "Published", "Published", "Unconfirmed estimate")
 )
 
 scale_df$model <- forcats::fct_inorder(scale_df$model)
@@ -565,10 +613,11 @@ p_scale <- ggplot(scale_df, aes(x = model, y = params, fill = type)) +
   geom_text(aes(label = scales::label_number(scale_cut = scales::cut_short_scale())(params)),
             vjust = -0.5, size = 3.5, fontface = "bold") +
   scale_y_log10(labels = scales::label_number(scale_cut = scales::cut_short_scale())) +
-  scale_fill_manual(values = c("This Project" = "#1565C0", "Published" = "#E53935")) +
+  scale_fill_manual(values = c("This Project" = "#1565C0", "Published" = "#E53935",
+                               "Unconfirmed estimate" = "#FFB300")) +
   labs(
-    title    = "Model Scale — From 15 Parameters to 1.8 Trillion",
-    subtitle = "Log scale! Each step up is 10× more parameters.\nOur scripts use tiny models. Production deep learning uses billions.\nGPT-4 has ~120 million times more parameters than our XGBoost.",
+    title    = "Model Scale — From 15 Parameters to Hundreds of Billions and Beyond",
+    subtitle = "Log scale! Each gridline step is 10× more parameters.\nOur scripts use tiny models. Production deep learning uses billions.\nGPT-4's size is not published; the rumoured ~1.8 trillion would be roughly\n360 million times our XGBoost figure (1.8e12 / 5e3). Treat as an estimate.",
     x = NULL, y = "Number of Parameters (log scale)", fill = NULL
   ) +
   theme_ml +
@@ -616,21 +665,23 @@ cat("    in the image. Great for images, useless for tabular data.\n")
 cat("4.  RNNs process SEQUENCES by maintaining a hidden state — a\n")
 cat("    memory of everything seen so far. But they struggle with\n")
 cat("    long-range dependencies (vanishing gradients).\n")
-cat("5.  LSTMs solve the vanishing gradient problem with GATES that\n")
+cat("5.  LSTMs MITIGATE the vanishing gradient problem with GATES that\n")
 cat("    learn what to remember (forget gate), what to store (input\n")
 cat("    gate), and what to output (output gate).\n")
 cat("6.  TRANSFORMERS replaced RNNs by using SELF-ATTENTION: every\n")
 cat("    word looks at every other word simultaneously. This enables\n")
-cat("    parallel processing and long-range understanding.\n")
+cat("    parallel processing and long-range understanding. (For the real\n")
+cat("    Q/K/V attention maths, see notebook 22.)\n")
 cat("7.  GPT, BERT, ChatGPT are all Transformers. They're pre-trained\n")
 cat("    on billions of words and can be fine-tuned for specific tasks.\n")
 cat("8.  For TABULAR data (what we've been doing), tree-based models\n")
-cat("    (XGBoost, Random Forest) usually BEAT deep learning.\n")
+cat("    (XGBoost, Random Forest) often match or beat deep learning.\n")
 cat("    Deep learning shines on images, text, audio, and sequences.\n")
 cat("9.  There's a fundamental tradeoff: more powerful models are\n")
 cat("    harder to interpret. Deep learning lives at the high-power,\n")
 cat("    low-interpretability end of the spectrum.\n")
-cat("10. Modern AI models have TRILLIONS of parameters. Our scripts\n")
+cat("10. Frontier AI models have hundreds of billions of parameters or\n")
+cat("    more (exact sizes of most are unpublished). Our scripts\n")
 cat("    use models with hundreds to thousands. Same concepts,\n")
 cat("    vastly different scale.\n")
 

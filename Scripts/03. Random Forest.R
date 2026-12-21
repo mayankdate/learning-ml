@@ -19,10 +19,16 @@ pacman::p_load(
   caret,            # Train/test split, CV
   pROC,             # ROC curves
   randomForest,     # The classic RF implementation
-  pdp               # Partial dependence plots
+  pdp,              # Partial dependence plots
+  here              # Finds the project root folder (see Working directory below)
 )
 
-setwd(dirname(dirname(rstudioapi::getActiveDocumentContext()$path)))
+# ---- Working directory ----
+# All paths below are relative to the project root (the folder that holds the
+# .Rproj file). here::here() finds that folder from wherever you run the script
+# (RStudio, VS Code, or the command line), unlike rstudioapi, which only works
+# inside RStudio.
+setwd(here::here())
 dir.create("Outputs/Random_Forest", showWarnings = FALSE, recursive = TRUE)
 out_dir <- "Outputs/Random_Forest"
 
@@ -243,6 +249,16 @@ cat("Data ready — no scaling or encoding needed for tree-based models.\n")
 # importance = TRUE: compute feature importance (slightly slower but essential)
 # nodesize = 5: each leaf must have at least 5 patients
 
+# TWO THINGS WORTH KNOWING FOR LATER:
+#   1. Class imbalance. Only ~6% of patients have heart disease, so each tree sees few
+#      positive cases. randomForest can re-weight classes (classwt = ...) or sample
+#      the classes in balanced proportions (strata + sampsize = ...), which often
+#      improves recall at the cost of calibrated probabilities. We keep the plain
+#      forest here so the probabilities stay interpretable as risks.
+#   2. Speed. The `ranger` package is a much faster modern implementation of the same
+#      algorithm (it also supports class.weights and built-in permutation importance).
+#      For big data, switch to ranger::ranger(..., probability = TRUE).
+
 set.seed(42)
 
 rf_model <- randomForest::randomForest(
@@ -365,7 +381,16 @@ mtry_values <- 2:length(features)  # Test every value from 2 up to 13 (all featu
 #     2. Extracts the final OOB error rate (the last row of err.rate = after all 300 trees)
 #     3. Returns a one-row tibble with the mtry value and its OOB error
 #   map_dfr() then stacks all 12 one-row tibbles into a single 12-row table.
-#   We then find the mtry with the lowest OOB error.
+#   We then pick the mtry with the HIGHEST out-of-bag AUC.
+#
+# WHY OOB AUC AND NOT OOB ERROR (accuracy)?
+#   With only ~6% heart disease, a forest that predicts "no disease" for everybody
+#   already has ~94% accuracy. The error rate then changes only in the 2nd or 3rd
+#   decimal between mtry values, and those differences are mostly noise. AUC instead
+#   measures how well the forest RANKS sick patients above healthy ones, which is what
+#   we care about and is much more sensitive for rare outcomes.
+#   The forest stores each patient's out-of-bag votes in rf_temp$votes, so we can
+#   compute an honest AUC without any separate validation set.
 
 mtry_results <- purrr::map_dfr(mtry_values, function(m) {
   rf_temp <- randomForest::randomForest(
@@ -380,13 +405,21 @@ mtry_results <- purrr::map_dfr(mtry_values, function(m) {
   # We take the "OOB" column = overall out-of-bag error rate
   oob_err <- rf_temp$err.rate[nrow(rf_temp$err.rate), "OOB"]
   
-  tibble(mtry = m, oob_error = oob_err)
+  # rf_temp$votes = for each training patient, the share of trees (among the trees that
+  # did NOT train on that patient) voting "1" = heart disease. That is an out-of-bag
+  # probability, so an AUC computed from it is an honest, validation-style AUC.
+  oob_votes <- rf_temp$votes[, "1"]
+  keep      <- !is.na(oob_votes)    # a patient that was never out-of-bag would be NA
+  oob_auc   <- as.numeric(pROC::auc(pROC::roc(train_df[[target]][keep], oob_votes[keep], quiet = TRUE)))
+  
+  tibble(mtry = m, oob_error = oob_err, oob_auc = oob_auc)
 })
 
-best_mtry <- mtry_results$mtry[which.min(mtry_results$oob_error)]
+# Pick the mtry with the highest OOB AUC (the error rate is kept in the table for reference)
+best_mtry <- mtry_results$mtry[which.max(mtry_results$oob_auc)]
 
 p_mtry <- mtry_results %>%
-  ggplot(aes(x = mtry, y = oob_error)) +
+  ggplot(aes(x = mtry, y = oob_auc)) +
   geom_line(color = "#5C6BC0", linewidth = 1.2) +
   geom_point(color = "#5C6BC0", size = 3) +
   geom_point(
@@ -394,7 +427,7 @@ p_mtry <- mtry_results %>%
     color = "#F44336", size = 5, shape = 18
   ) +
   annotate("text",
-           x = best_mtry + 0.5, y = min(mtry_results$oob_error),
+           x = best_mtry + 0.5, y = max(mtry_results$oob_auc),
            label = paste("Best mtry =", best_mtry),
            hjust = 0, fontface = "bold", color = "#F44336"
   ) +
@@ -402,9 +435,9 @@ p_mtry <- mtry_results %>%
     title    = "Tuning mtry — Features Considered Per Split",
     subtitle = paste(
       "Low mtry = diverse but weak trees. High mtry = strong but similar trees.\n",
-      "The sweet spot minimizes OOB error."
+      "The sweet spot maximizes out-of-bag AUC."
     ),
-    x = "mtry (features per split)", y = "OOB Error Rate"
+    x = "mtry (features per split)", y = "Out-of-Bag AUC"
   ) +
   theme_ml
 
@@ -412,8 +445,10 @@ print(p_mtry)
 ggsave(file.path(out_dir, "02_mtry_tuning.png"), p_mtry,
        width = 9, height = 6, dpi = 150, bg = "white")
 
-cat("Best mtry:", best_mtry, "with OOB error:",
-    round(min(mtry_results$oob_error) * 100, 2), "%\n")
+cat("Best mtry:", best_mtry, "with OOB AUC:",
+    round(max(mtry_results$oob_auc), 4), "\n")
+cat("(For reference, OOB error rates barely move across mtry:",
+    paste(round(range(mtry_results$oob_error) * 100, 2), collapse = "% to "), "%)\n")
 
 
 # ---- 5B: Retrain with Best mtry ----
@@ -460,8 +495,17 @@ cat("Refit with mtry =", best_mtry, "| OOB error:",
 # in Section 7: if train probability is much higher than test, the model
 # memorized the training data rather than learning general patterns.
 
-train_probs <- predict(rf_tuned, newdata = train_df, type = "prob")[, "1"]
-test_probs  <- predict(rf_tuned, newdata = test_df, type = "prob")[, "1"]
+# WARNING — in-sample predictions from a random forest are NOT honest. Each tree was
+# trained on ~63% of the training patients, so when we ask the whole forest to predict
+# a training patient, many trees have literally seen that patient's answer. The result
+# (an AUC near 1.0) just measures memorisation. That is why we keep TWO versions:
+#   train_probs_insample = predict() on the training rows (misleading; shown for teaching)
+#   train_probs          = OUT-OF-BAG votes (rf_tuned$votes): for each patient, only the
+#                          trees that never saw them vote. This is the fair "training-side"
+#                          estimate and what we use for the threshold and overfitting check.
+train_probs_insample <- predict(rf_tuned, newdata = train_df, type = "prob")[, "1"]
+train_probs          <- rf_tuned$votes[, "1"]
+test_probs           <- predict(rf_tuned, newdata = test_df, type = "prob")[, "1"]
 
 cat("\nTest predictions — Mean:", round(mean(test_probs), 3),
     "| Range:", round(min(test_probs), 3), "-", round(max(test_probs), 3), "\n")
@@ -589,9 +633,17 @@ if (has_tree) cat("Decision Tree AUC:", tree_results$auc, "\n")
 #   Youden's J statistic picks the threshold that maximizes
 #   (Sensitivity + Specificity - 1) — a good general-purpose default.
 
-optimal_coords <- pROC::coords(roc_obj, "best",
+# We pick the threshold from the OUT-OF-BAG probabilities (train_probs), NOT from the
+# test ROC. Choosing it on the test set would let test answers leak into our decision
+# and flatter precision/recall/F1 measured on that same test set. (We also cannot use
+# in-sample predictions: they are near-perfect because the forest memorised them.)
+# The threshold is then fixed and simply applied to the test set.
+oob_keep <- !is.na(train_probs)
+oob_roc  <- pROC::roc(as.numeric(as.character(train_df[[target]]))[oob_keep],
+                      train_probs[oob_keep], quiet = TRUE)
+optimal_coords <- pROC::coords(oob_roc, "best",
                                ret = c("threshold", "sensitivity", "specificity"))
-optimal_threshold <- optimal_coords$threshold
+optimal_threshold <- optimal_coords$threshold[1]   # [1] in case of ties
 
 test_pred_class <- ifelse(test_probs >= optimal_threshold, 1, 0)
 test_actual     <- as.numeric(as.character(test_df[[target]]))
@@ -694,13 +746,21 @@ ggsave(file.path(out_dir, "05_predicted_probabilities.png"), p_prob_dist,
 #   (It can waste computation, but it won't hurt accuracy.)
 # ============================================================ #
 
-train_roc <- pROC::roc(as.numeric(as.character(train_df[[target]])), train_probs, quiet = TRUE)
+# The naive check (predict on the training rows) is MISLEADING for random forests:
+train_auc_insample <- round(as.numeric(pROC::auc(pROC::roc(
+  as.numeric(as.character(train_df[[target]])), train_probs_insample, quiet = TRUE))), 3)
+# The honest check uses out-of-bag predictions: every patient is scored only by the
+# trees that never saw them, so this behaves like a validation-set AUC.
+train_roc <- oob_roc
 train_auc <- round(as.numeric(pROC::auc(train_roc)), 3)
 
 cat("\n--- Overfitting Check ---\n")
-cat("Train AUC:", train_auc, "\n")
+cat("In-sample AUC (trees have seen these patients -> inflated, ignore):", train_auc_insample, "\n")
+cat("Out-of-bag (OOB) AUC on training data:", train_auc, "\n")
 cat("Test AUC: ", auc_val, "\n")
-cat("Gap:", round(train_auc - auc_val, 3), "\n")
+cat("Gap (OOB - test):", round(train_auc - auc_val, 3), "\n")
+cat("An in-sample AUC close to 1 is NOT overfitting that hurts us; it is how random forests\n")
+cat("work (deep trees memorise). What matters is whether OOB and test AUC agree.\n")
 
 if (train_auc - auc_val > 0.05) {
   cat("Notable gap — some overfitting. Individual trees memorize training data,\n")
